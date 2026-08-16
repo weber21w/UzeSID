@@ -30,11 +30,6 @@ typedef int8_t   s8;
 typedef int16_t  s16;
 typedef int32_t  s32;
 #endif
-#ifndef UZESID_64_TYPES_DEFINED
-#define UZESID_64_TYPES_DEFINED 1
-typedef uint64_t u64;
-typedef int64_t  s64;
-#endif
 #ifndef CYCLE_T_DEFINED
 typedef u32 cycle_t;
 #define CYCLE_T_DEFINED 1
@@ -47,7 +42,6 @@ extern u16 joypad1_status_lo, joypad2_status_lo;
 extern u16 joypad1_status_hi, joypad2_status_hi;
 extern BYTE rcv_spi(void);
 
-#define SD_SELECT()      PORTD &= ~(1 << 6)
 #define SD_DESELECT()    PORTD |=  (1 << 6)
 #ifdef __AVR__
 #define Wait200ns() do { asm volatile("lpm\n\tlpm\n\t"); } while(0)
@@ -74,6 +68,73 @@ extern BYTE rcv_spi(void);
 #if (UZESID_SYNTH_DUP != 1u) && (UZESID_SYNTH_DUP != 2u)
 #error UZESID_SYNTH_DUP must be 1 or 2
 #endif
+/* Compact SID filter approximation.  Enabled by default for release builds;
+ * set UZESID_FILTER=0 (or make SID_FILTER=0) for the original unfiltered path. */
+#ifndef UZESID_FILTER
+#define UZESID_FILTER          1u
+#endif
+#if (UZESID_FILTER != 0u) && (UZESID_FILTER != 1u)
+#error UZESID_FILTER must be 0 or 1
+#endif
+/* Combined low-pass + band-pass output headroom.  The compact SVF otherwise
+ * sums both full-scale digital states, unlike the SID's analog output summer,
+ * and high resonance can hit the 8-bit clamp.  Disable for A/B comparison. */
+#ifndef UZESID_FILTER_LPBP_HEADROOM
+#define UZESID_FILTER_LPBP_HEADROOM 1u
+#endif
+#if (UZESID_FILTER_LPBP_HEADROOM != 0u) && (UZESID_FILTER_LPBP_HEADROOM != 1u)
+#error UZESID_FILTER_LPBP_HEADROOM must be 0 or 1
+#endif
+/* Pulse bandwidth treatment at the low Uzebox synthesis rate.  Level 1 is the
+ * earlier one-sample edge average; level 2 uses midpoint+endpoint decisions;
+ * level 3 uses four within-sample decisions for stronger alias suppression.
+ * Hardware testing selected level 3 as the release default: it sounded a little
+ * cleaner than level 2 without bringing back scanline flicker. All modes are
+ * stateless and use zero additional SRAM. */
+#ifndef UZESID_PULSE_SMOOTH
+#define UZESID_PULSE_SMOOTH    3u
+#endif
+#if (UZESID_PULSE_SMOOTH > 3u)
+#error UZESID_PULSE_SMOOTH must be 0, 1, 2, or 3
+#endif
+/* SID-style exponential decay/release approximation.  This keeps the
+ * decimated envelope service used by UzeSID, but applies the SID's exponential
+ * counter breakpoints and exact 16 sustain levels.  Disable for A/B testing
+ * with the former linear envelope path. */
+#ifndef UZESID_EXP_ENVELOPE
+#define UZESID_EXP_ENVELOPE    1u
+#endif
+#if (UZESID_EXP_ENVELOPE != 0u) && (UZESID_EXP_ENVELOPE != 1u)
+#error UZESID_EXP_ENVELOPE must be 0 or 1
+#endif
+/* Cheap hard-restart recognition. Some SID players deliberately gate a voice
+ * off, write AD=$00 and SR=$00, restore the normal ADSR values, then gate the
+ * voice back on after a short delay. Cached register playback preserves the
+ * write order but not the original 6510-cycle spacing, so this optional
+ * heuristic discharges the envelope when that explicit pattern is observed. */
+#ifndef UZESID_HARD_RESTART
+#define UZESID_HARD_RESTART   1u
+#endif
+#if (UZESID_HARD_RESTART != 0u) && (UZESID_HARD_RESTART != 1u)
+#error UZESID_HARD_RESTART must be 0 or 1
+#endif
+/* Release-size options.  Preferences are temporarily disabled by default so
+ * the ROM does not pull in the kernel EEPROM block API.  Color still defaults
+ * to DEFAULT_COLOR_MASK and can be changed for the current session. */
+#ifndef UZESID_EEPROM_PREFS
+#define UZESID_EEPROM_PREFS    0u
+#endif
+#if (UZESID_EEPROM_PREFS != 0u) && (UZESID_EEPROM_PREFS != 1u)
+#error UZESID_EEPROM_PREFS must be 0 or 1
+#endif
+/* User master-volume controls are also disabled for the release-size build.
+ * SID $D418 volume remains fully implemented. */
+#ifndef UZESID_VOLUME_CONTROL
+#define UZESID_VOLUME_CONTROL  0u
+#endif
+#if (UZESID_VOLUME_CONTROL != 0u) && (UZESID_VOLUME_CONTROL != 1u)
+#error UZESID_VOLUME_CONTROL must be 0 or 1
+#endif
 #define UZESID_SYNTH_SPF       (UZE_SAMPLES_PER_FRAME / UZESID_SYNTH_DUP)
 #ifndef UZESID_NATIVE_RENDER_LINES
 #define UZESID_NATIVE_RENDER_LINES 8u
@@ -91,14 +152,13 @@ extern BYTE rcv_spi(void);
 #endif
 
 #define SPI_BANK_SIZE (64UL*1024UL)
-#define UZESID_SPI_CPU_BANK      0u
-#define UZESID_SPI_CPU_BASE      0UL
 #define UZESID_SPI_TEMP_BASE     (64UL * 1024UL)
 #define UZESID_SPI_SCRATCH_SIZE  0x0800UL
 #define UZESID_TEMP_SPI_OFS      (UZESID_SPI_TEMP_BASE + UZESID_SPI_SCRATCH_SIZE)
 #define UZESID_RAWLIST_BASE      UZESID_SPI_TEMP_BASE
 #define UZESID_RAWLIST_MAX       63
-#define UZESID_SELECTED_PATH_OFS  (UZESID_RAWLIST_BASE + ((u32)UZESID_RAWLIST_MAX * 32UL))
+#define UZESID_SELECTED_PATH_SIZE 32UL
+#define UZESID_SELECTED_PATH_ADDR 0xffe0u
 #define UZESID_RAW_REQUIRED_RAM  (UZESID_SPI_TEMP_BASE + SPI_BANK_SIZE)
 /* The cached-song browser may reuse bank 0 after capture has finished: cached
  * playback lives in banks 1+, and a later raw SID load reinitializes C64 RAM. */
@@ -127,13 +187,8 @@ inline static u8 f_rand(void){
 }
 
 void SIDInit(void);
-void SIDExit(void);
 void SIDReset(cycle_t now);
-void SIDCalcBuffer(u8 *buf, int count);
-void SIDExecute(void);
-void SIDSetReplayFreq(int freq);
 void SIDSetClockHz(u32 clock_hz);
-void SIDAdjustSpeed(int percent);
 void SIDWriteRegister(u8 reg, u8 val);
 void SIDBeginRegisterBatch(void);
 void SIDEndRegisterBatch(void);
@@ -144,19 +199,15 @@ void cia_th_write(u8 byte);
 u32  sid_read (u32 adr, cycle_t now);
 void sid_write(u32 adr, u32 byte, cycle_t now, u8 rmw);
 
-u64 GetTicks_usec(void);
-void Delay_usec(u32 usec);
 
 #define UZESID_FRAME_SAMPLES 262
 #define SAMPLE_RATE          (UZESID_FRAME_SAMPLES * 60UL)
-#define BUFFER_SIZE          UZESID_FRAME_SAMPLES
 
 #define CONT_BTN_W 16
 #define CONT_BAR_X 40
 #define CONT_BAR_W (13 * CONT_BTN_W)
 #define CONT_BTN_H CONT_BTN_W
 #define CONT_BAR_Y 0
-#define CONT_BAR_H CONT_BTN_H
 
 /* Keep the complete UzeMOD-compatible font sheet.  Tiles 64..127 are the
  * inverse font used by the file-browser selection bar. */
@@ -174,9 +225,7 @@ void Delay_usec(u32 usec);
 
 #define PS_LOADED  1
 #define PS_PLAYING 2
-#define PS_STOP    4
 #define PS_PAUSE   8
-#define PS_SHUFFLE 16
 #define PS_DRAWN   32
 
 #define PTIME_X (SCREEN_TILES_H - 9)
@@ -190,7 +239,9 @@ void Delay_usec(u32 usec);
 extern FATFS fs;
 extern u16 oldpad, pad;
 extern u8 play_state;
+#if UZESID_VOLUME_CONTROL
 extern u8 masterVolume;
+#endif
 
 #define UZESID_PLAYER_FRAME_NO_TICK 0
 #define UZESID_PLAYER_FRAME_TICK 1
@@ -208,7 +259,9 @@ typedef struct {
 
 typedef struct {
     UzesidUzsdStream stream;
+#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
     UzesidSidSink sink;
+#endif
     u8 enabled;
     u8 auto_loop;
     u8 last_error;
@@ -222,9 +275,7 @@ typedef struct {
 
 int UzesidPlayerOpenStream(UzesidPlayer *pl, const UzesidUzsdStream *stream, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop);
 int UzesidPlayerOpenSpiTemp(UzesidPlayer *pl, u32 base_offset, u32 total_size, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop);
-int UzesidPlayerOpenCachedEntry(UzesidPlayer *pl, const UzesidUsdc *usdc, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop);
 int UzesidPlayerRestart(UzesidPlayer *pl);
-void UzesidPlayerStop(UzesidPlayer *pl);
 int UzesidPlayerStepVideoFrame(UzesidPlayer *pl);
 
 typedef struct { u8 reserved; } UzesidUzeSidSinkState;
@@ -243,18 +294,8 @@ void UzesidUzeSidMakeSink(UzesidSidSink *sink, UzesidUzeSidSinkState *state);
 #ifndef MONO_GAIN_V3_Q12_4
 #define MONO_GAIN_V3_Q12_4 16
 #endif
-#ifndef MONO_GAIN_V4_Q12_4
-#define MONO_GAIN_V4_Q12_4 16
-#endif
 static const u16 k_gain_q12_4[3] = { MONO_GAIN_V1_Q12_4, MONO_GAIN_V2_Q12_4, MONO_GAIN_V3_Q12_4 };
 extern u8 k_gain_q12_4_mv[3];
 
-#define SID_6581 0
-#define SID_8580 1
-#ifndef SID_MODEL
-#define SID_MODEL SID_6581
-#endif
-
-#include "tables.inc"
 
 #endif

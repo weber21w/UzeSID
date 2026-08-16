@@ -5,7 +5,6 @@
 #endif
 #include "Emulation.h"
 
-extern BYTE rcv_spi();
 
 int number_of_songs = 1;
 int current_song = 0;
@@ -13,8 +12,6 @@ u16 play_adr = 0;
 cycle_t cycles_per_second;
 u16 cia_timer;
 
-#ifdef UZESID_HAVE_PFF
-#endif
 
 /*
  * Uzebox-only SID core plus minimal raw PSID loading/capture helpers.
@@ -26,6 +23,7 @@ u32 f_rand_seed = 1;
 u8 k_gain_q12_4_mv[3] = {0,0,0};
 static u16 sid_cycles;
 static u16 k_q8_8;
+static u16 eg_table[16];
 #if UZESID_SYNTH_DUP == 2u
 static u8 sid_interp_prev = 128u;
 static u8 sid_interp_valid;
@@ -40,6 +38,15 @@ static u8 sid_env_phase;
 #define SID_DIRTY_GAIN    0x80u
 static u8 sid_batch_active;
 static u8 sid_derived_dirty;
+#if UZESID_FILTER
+/* Runtime filter selection. F0 bypasses filtering; F1 is the proven filter;
+ * F2/F3 progressively damp resonance without adding sample-loop work. */
+static u8 sid_filter_mode = 1u;
+/* Cached at register-write rate to keep coefficient setup out of 15.72 kHz. */
+static u8 sid_filter_coeff;
+static u8 sid_filter_damping;
+#define SID_FILTER_DAMPING_MAX 31u
+#endif
 /* Raw 6510 emulation and cached playback are mutually exclusive.  Reuse the
  * 512-byte emulation/database work buffer as the 262-byte audio staging frame;
  * the frame is copied to the inactive mixer bank before any UI/database work
@@ -79,7 +86,26 @@ struct voice_t {
 
 struct osid_t {
 	voice_t voice[3];
-	u8  regs[32];
+	/* Only $D400-$D418 (25 bytes) are real writable SID registers. Keep the
+	 * filter and hard-restart scratch typed instead of packing them back into
+	 * unused register slots; total SRAM remains unchanged. */
+	union {
+		struct {
+			u8 regs[25];
+#if UZESID_FILTER
+			s16 filter_low;
+			s16 filter_band;
+#else
+			u8 filter_scratch[4];
+#endif
+#if UZESID_HARD_RESTART
+			u8 hard_restart[3];
+#else
+			u8 restart_scratch[3];
+#endif
+		};
+		u8 sid_state_bytes[32];
+	};
 	u8  last_written_byte;
 	u8  volume;
 };
@@ -91,6 +117,21 @@ enum { WAVE_NONE, WAVE_TRI, WAVE_SAW, WAVE_RECT, WAVE_NOISE };
 /* Idle and sustain require no periodic work.  Keep the three moving states
  * contiguous so the audio-rate envelope gate is a single comparison. */
 enum { EG_IDLE, EG_SUSTAIN, EG_ATTACK, EG_DECAY, EG_RELEASE };
+
+
+#if UZESID_HARD_RESTART
+/* One compact state byte per voice shares the SID core's 32-byte register/
+ * scratch block, so hard-restart recognition adds no static SRAM. */
+enum { HR_NONE, HR_ARMED, HR_AD_ZERO, HR_SR_ZERO, HR_READY };
+
+static UZESID_NOINLINE void sid_hard_restart_zero(osid_t *S, u8 v, u8 is_sr){
+	u8 *state = &S->hard_restart[v];
+	if(*state == HR_ARMED)
+		*state = is_sr ? HR_SR_ZERO : HR_AD_ZERO;
+	else if((is_sr && *state == HR_AD_ZERO) || (!is_sr && *state == HR_SR_ZERO))
+		*state = HR_READY;
+}
+#endif
 
 /* Audio-rate lookup tables trade plentiful flash for AVR cycles. */
 static const u8 sid_wave_mode_map[16] PROGMEM = {
@@ -112,9 +153,10 @@ static inline u8 clamp_gain_u8(u16 gain){
 
 static inline void update_voice_amp(voice_t *v, u8 gain){
 	u8 env = (u8)(v->eg_level >> 8);
-	/* SID volume, envelope, per-channel gain, and the user master volume all
-	 * change far more slowly than oscillator phase.  Cache their product here
-	 * so the audio-rate loop needs only the waveform x amplitude multiply. */
+	/* SID volume, envelope, and per-channel gain change far more slowly than
+	 * oscillator phase. Cache their product so the audio-rate loop needs only
+	 * the waveform x amplitude multiply. */
+#if UZESID_VOLUME_CONTROL
 #ifdef __AVR__
 	u8 amp;
 	/* Exact equivalent of floor(floor(env*gain/256)*master/64), using the
@@ -139,6 +181,22 @@ static inline void update_voice_amp(voice_t *v, u8 gain){
 	u16 amp = (u16)(((u16)env * gain) >> 8);
 	v->amp = (u8)((amp * masterVolume) >> 6);
 #endif
+#else
+#ifdef __AVR__
+	u8 amp;
+	asm volatile(
+		"mul %1,%2\n\t"
+		"mov %0,r1\n\t"
+		"clr __zero_reg__\n\t"
+		: "=&r" (amp)
+		: "r" (env), "r" (gain)
+		: "r0", "r1"
+	);
+	v->amp = amp;
+#else
+	v->amp = (u8)(((u16)env * gain) >> 8);
+#endif
+#endif
 }
 
 static void update_sid_gains(osid_t *S){
@@ -152,33 +210,28 @@ static void update_sid_gains(osid_t *S){
 
 void osid_reset(osid_t *S){
 	int v;
-	memset(S->regs, 0, sizeof(S->regs));
-	S->last_written_byte = 0;
+	/* Reset is outside the audio hot path. Clearing the complete core is
+	 * smaller than individually zeroing every voice member; osid_init restores
+	 * the six fixed modulation pointers immediately afterward. */
+	memset(S, 0, sizeof(*S));
+	osid_init(S, 0);
 	S->volume = 15;
 	S->regs[24] = 0x0f;
+#if UZESID_FILTER
+	sid_filter_coeff = 1u;
+	sid_filter_damping = 24u;
+#endif
 
 	for(v = 0; v < 3; v++){
-		S->voice[v].wave = WAVE_NONE;
-		S->voice[v].eg_state = EG_IDLE;
-		S->voice[v].count = 0;
-		S->voice[v].add = 0;
-		S->voice[v].freq = 0;
-		S->voice[v].pw = 0;
-		S->voice[v].eg_level = 0;
-		S->voice[v].amp = 0;
-		S->voice[v].s_level = 0;
-		S->voice[v].a_add = eg_table[0];
-		S->voice[v].d_sub = eg_table[0];
-		S->voice[v].r_sub = eg_table[0];
-		S->voice[v].gate = 0;
-		S->voice[v].ring = 0;
-		S->voice[v].test = 0;
-		S->voice[v].sync = 0;
+		voice_t *voice = &S->voice[v];
+		voice->a_add = eg_table[0];
+		voice->d_sub = eg_table[0];
+		voice->r_sub = eg_table[0];
 		/* The physical SID noise LFSR powers up non-zero.  A zero state never
 		 * advances and was one source of incorrect percussion timbre. */
-		S->voice[v].noise_lo = 0xf8u;
-		S->voice[v].noise_mid = 0xffu;
-		S->voice[v].noise_hi = 0x7fu;
+		voice->noise_lo = 0xf8u;
+		voice->noise_mid = 0xffu;
+		voice->noise_hi = 0x7fu;
 	}
 #if UZESID_SYNTH_DUP == 2u
 	sid_interp_prev = 128u;
@@ -261,7 +314,6 @@ void SIDSetClockHz(u32 clock_hz){
 
 void SIDInit(void){
 	cycles_per_second = SID_DEFAULT_CLOCK_HZ;
-	CPUInit();
 	MemoryInit();
 	osid_init(sid, 0);
 	SIDClockFreqChanged();
@@ -320,6 +372,30 @@ static void sid_apply_register(osid_t *S, u8 adr, u8 byte){
 		v = 2u;
 		local = (u8)(adr - 14u);
 	}else{
+#if UZESID_FILTER
+		/* Cached playback bypasses osid_write(), so keep the filter/control
+		 * registers mirrored. Derive slow-changing coefficients on writes. */
+		if(adr >= 21u && adr <= 24u){
+			S->regs[adr] = byte;
+			if(adr == 22u){
+				u8 c;
+				/* The compact low-rate SVF sounds better with the original linear
+				 * cutoff mapping than with the attempted 6581 DAC curve.  Keep this
+				 * deliberately simple and stable; FC_LO remains mirrored for cache
+				 * compatibility but does not affect the coefficient. */
+				c = (u8)(1u + (byte >> 1));
+				c = (u8)(c - (c >> 7));
+#if UZESID_SYNTH_DUP == 1u
+				sid_filter_coeff = c;
+#else
+				sid_filter_coeff = (c >= 64u) ? 127u : (u8)(c << 1);
+#endif
+			}else if(adr == 23u){
+				u8 d = (u8)(20u + (sid_filter_mode << 2) - (byte >> 4));
+				sid_filter_damping = (d > SID_FILTER_DAMPING_MAX) ? SID_FILTER_DAMPING_MAX : d;
+			}
+		}
+#endif
 		if(adr == 24u){
 			S->volume = (u8)(byte & 0x0fu);
 			if(sid_batch_active)
@@ -349,21 +425,35 @@ static void sid_apply_register(osid_t *S, u8 adr, u8 byte){
 			break;
 
 		case 2:
-			voice->pw = (u16)((voice->pw & 0x0f00u) | (u16)byte);
+			/* Store the 12-bit pulse threshold pre-aligned to phase bits 31..16. */
+			voice->pw = (u16)((voice->pw & 0xf000u) | ((u16)byte << 4));
 			break;
 
 		case 3:
-			voice->pw = (u16)((voice->pw & 0x00ffu) |
-				(((u16)byte & 0x0fu) << 8));
+			voice->pw = (u16)((voice->pw & 0x0ff0u) |
+				(((u16)byte & 0x0fu) << 12));
 			break;
 
 		case 4:
 			voice->wave = pgm_read_byte(&sid_wave_mode_map[(byte >> 4) & 0x0f]);
 			if((byte & 1u) != voice->gate){
-				if(byte & 1u)
+				if(byte & 1u){
+#if UZESID_HARD_RESTART
+					if(S->hard_restart[v] == HR_READY)
+						voice->eg_level = 0u;
+					S->hard_restart[v] = HR_NONE;
+#endif
 					voice->eg_state = EG_ATTACK;
-				else if(voice->eg_state != EG_IDLE)
-					voice->eg_state = EG_RELEASE;
+				}else{
+					if(voice->eg_state != EG_IDLE)
+						voice->eg_state = EG_RELEASE;
+#if UZESID_HARD_RESTART
+					S->hard_restart[v] = HR_ARMED;
+#endif
+				}
+#if UZESID_EXP_ENVELOPE
+				voice->s_level &= 0xff00u;
+#endif
 				/* Apply a gate transition on the next sample rather than waiting up
 				 * to a complete decimation block. */
 				sid_env_phase = 1u;
@@ -379,11 +469,26 @@ static void sid_apply_register(osid_t *S, u8 adr, u8 byte){
 		case 5:
 			voice->a_add = eg_table[(byte >> 4) & 0x0f];
 			voice->d_sub = eg_table[byte & 0x0f];
+#if UZESID_HARD_RESTART
+			if(!voice->gate && byte == 0u &&
+			   S->hard_restart[v] != HR_NONE)
+				sid_hard_restart_zero(S, v, 0u);
+#endif
 			break;
 
 		default: /* local register 6 */
+#if UZESID_EXP_ENVELOPE
+			voice->s_level = (u16)((((u16)((byte >> 4) & 0x0fu) * 0x11u) << 8) |
+				(voice->s_level & 0x00ffu));
+#else
 			voice->s_level = (u16)((byte >> 4) & 0x0f) << 12;
+#endif
 			voice->r_sub = eg_table[byte & 0x0f];
+#if UZESID_HARD_RESTART
+			if(!voice->gate && byte == 0u &&
+			   S->hard_restart[v] != HR_NONE)
+				sid_hard_restart_zero(S, v, 1u);
+#endif
 			/* A sustain-level write must wake a held envelope so it can settle
 			 * to the new level on the next decimated envelope step. */
 			if(voice->eg_state == EG_SUSTAIN)
@@ -401,7 +506,12 @@ void osid_write(osid_t *S, u32 adr, u32 byte, cycle_t now, u8 rmw){
 	if(reg >= 0x1du)
 		return;
 
-	S->last_written_byte = S->regs[reg] = (u8)byte;
+	/* POT/OSC3/ENV3 addresses are read-only on the SID.  Preserve the write-bus
+	 * latch behavior, but do not let writes to 25..28 overwrite filter scratch. */
+	S->last_written_byte = (u8)byte;
+	if(reg >= UZESID_UZSD_INIT_REG_COUNT)
+		return;
+	S->regs[reg] = (u8)byte;
 	cap_note(reg, (u8)byte);
 #if UZESID_ENABLE_CAPTURE
 	/* During pre-emulation the ordered register transitions are captured, but
@@ -491,38 +601,138 @@ static inline s8 voice_wave8(voice_t *v, u8 wave){
 	u32 phase = v->count;
 	u8 top = (u8)(phase >> 24);
 
-	switch(wave){
-		case WAVE_TRI: /* triangle, optionally ring-modulated */
+	/* NONE and NOISE are handled by calc_voice_sample(), so only the three
+	 * tonal waveforms reach this per-sample dispatch. */
+	if(wave == WAVE_SAW)
+		return (s8)(top ^ 0x80u);
+
+	if(wave == WAVE_RECT){
+		u16 phase_hi = (u16)(phase >> 16);
+		u8 high = (phase_hi < v->pw) ? 1u : 0u;
+#if UZESID_PULSE_SMOOTH == 1u
+		u8 previous = (u8)phase & 1u;
+		*((u8 *)&v->count) = high;
+		if(previous != high)
+			return -1;
+#elif UZESID_PULSE_SMOOTH == 2u
+		/* Average midpoint and endpoint decisions. */
+		u16 step_hi = (u16)(v->add >> 16);
+		u8 mid_high = (u16)(phase_hi - (step_hi >> 1)) < v->pw;
+		if(mid_high != high)
+			return -1;
+#elif UZESID_PULSE_SMOOTH == 3u
+		/* Four centered decisions approximate the pulse area covered by one
+		 * DAC sample.  This is still stateless and preserves the fundamental,
+		 * but suppresses more folded pulse harmonics than the 2-point path. */
 		{
-			u8 t;
-			if(v->ring && (v->mod_by->count & 0x80000000UL))
-				top ^= 0x80u;
-			t = (u8)(top & 0x7fu);
-			if(top & 0x80u)
-				t = (u8)(0x7fu - t);
-			return (s8)((u8)(t << 1) - 128u);
+			u16 step_hi = (u16)(v->add >> 16);
+			u16 q = (u16)(step_hi >> 2);
+			u8 n = high;
+			n += (u16)(phase_hi - q) < v->pw;
+			n += (u16)(phase_hi - (u16)(q << 1)) < v->pw;
+			n += (u16)(phase_hi - (u16)(q + (u16)(q << 1))) < v->pw;
+			if(n == 4u) return 127;
+			return (s8)((u8)(n << 6) ^ 0x80u);
 		}
-		case WAVE_SAW:
-			return (s8)(top ^ 0x80u);
-		case WAVE_RECT: /* pulse; threshold uses the upper 12 phase bits */
-			return (((u16)(phase >> 20)) < v->pw) ? 127 : -128;
-		default:
-			return 0;
+#endif
+		return high ? 127 : -128;
+	}
+
+	/* Triangle, optionally ring-modulated. */
+	if(v->ring && (v->mod_by->count & 0x80000000UL))
+		top ^= 0x80u;
+	{
+		u8 t = (u8)(top & 0x7fu);
+		if(top & 0x80u)
+			t = (u8)(0x7fu - t);
+		return (s8)((u8)(t << 1) - 128u);
 	}
 }
 
+#if UZESID_EXP_ENVELOPE
+/* Cheap SID-style exponential decay/release. The low byte of s_level is free
+ * with exact xx00 sustain targets and carries the power-of-two divider
+ * remainder, so slow envelopes continue moving without additional SRAM. */
+#define SID_ENV_SUSTAIN(v) ((u16)((v)->s_level & 0xff00u))
+#define SID_ENV_REM(v)     ((u8)((v)->s_level & 0x00ffu))
+
+static inline void sid_env_set_rem(voice_t *v, u8 rem){
+	v->s_level = (u16)((v->s_level & 0xff00u) | rem);
+}
+
+static UZESID_NOINLINE u16 sid_env_exp_fall(voice_t *v, u16 step, u16 target){
+	u16 level = v->eg_level;
+	u16 total = (u16)(step + SID_ENV_REM(v));
+	u8 env = (u8)(level >> 8);
+	u8 rem;
+
+	if(env > 0x5du){
+		step = total;
+		rem = 0u;
+	}else if(env > 0x36u){
+		step = (u16)(total >> 1);
+		rem = (u8)(total & 1u);
+	}else if(env > 0x1au){
+		step = (u16)(total >> 2);
+		rem = (u8)(total & 3u);
+	}else if(env > 0x0eu){
+		step = (u16)(total >> 3);
+		rem = (u8)(total & 7u);
+	}else if(env > 0x06u){
+		step = (u16)(total >> 4);
+		rem = (u8)(total & 15u);
+	}else{
+		/* Approximate the SID's final /30 stage with /32. */
+		step = (u16)(total >> 5);
+		rem = (u8)(total & 31u);
+	}
+	if(step >= (u16)(level - target)){
+		level = target;
+		rem = 0u;
+	}else{
+		level = (u16)(level - step);
+	}
+	sid_env_set_rem(v, rem);
+	return level;
+}
+#endif
+
+#if UZESID_EXP_ENVELOPE
+static UZESID_NOINLINE void update_envelope(voice_t *v){
+#else
 static inline void update_envelope(voice_t *v){
+#endif
 	switch(v->eg_state){
 		case EG_ATTACK: {
 			u16 old = v->eg_level;
+#if UZESID_EXP_ENVELOPE
+			/* Attack is linear on the SID.  Clamp at the real 8-bit maximum rather
+			 * than waiting for a 16-bit accumulator wrap. */
+			if(old >= 0xff00u || v->a_add >= (u16)(0xff00u - old)){
+				v->eg_level = 0xff00u;
+				v->eg_state = EG_DECAY;
+				sid_env_set_rem(v, 0u);
+			}else{
+				v->eg_level = (u16)(old + v->a_add);
+			}
+#else
 			v->eg_level = (u16)(old + v->a_add);
 			if(v->eg_level < old){
 				v->eg_level = 0xffffu;
 				v->eg_state = EG_DECAY;
 			}
+#endif
 			break;
 		}
 		case EG_DECAY:
+#if UZESID_EXP_ENVELOPE
+			v->eg_level = sid_env_exp_fall(v, v->d_sub, SID_ENV_SUSTAIN(v));
+			if(v->eg_level <= SID_ENV_SUSTAIN(v)){
+				v->eg_level = SID_ENV_SUSTAIN(v);
+				v->eg_state = EG_SUSTAIN;
+				sid_env_set_rem(v, 0u);
+			}
+#else
 			if(v->eg_level <= v->s_level ||
 			   (u16)(v->eg_level - v->s_level) <= v->d_sub){
 				v->eg_level = v->s_level;
@@ -530,14 +740,23 @@ static inline void update_envelope(voice_t *v){
 			}else{
 				v->eg_level = (u16)(v->eg_level - v->d_sub);
 			}
+#endif
 			break;
 		case EG_RELEASE:
+#if UZESID_EXP_ENVELOPE
+			v->eg_level = sid_env_exp_fall(v, v->r_sub, 0u);
+			if(v->eg_level == 0u){
+				v->eg_state = EG_IDLE;
+				sid_env_set_rem(v, 0u);
+			}
+#else
 			if(v->eg_level <= v->r_sub){
 				v->eg_level = 0;
 				v->eg_state = EG_IDLE;
 			}else{
 				v->eg_level = (u16)(v->eg_level - v->r_sub);
 			}
+#endif
 			break;
 		default:
 			break;
@@ -625,20 +844,97 @@ static inline s8 calc_voice_sample(voice_t *v){
 	return sid_scale_wave_amp(voice_wave8(v, wave), amp);
 }
 
-static s8 calc_sid_sample(osid_t *S){
-	s8 sum_output;
+#if UZESID_FILTER
+static inline s16 sid_filter_sample(osid_t *S, s16 input, u8 control){
+	s16 low = S->filter_low;
+	s16 band = S->filter_band;
+	s16 high;
+	s16 out = 0;
+	/* Cutoff/resonance setup is cached when SID registers change. */
+	u8 damping = sid_filter_damping;
+	u8 coeff = sid_filter_coeff;
+	u8 mode = (u8)(control & 0x70u);
 
-	if(--sid_env_phase == 0u){
-		sid_env_phase = UZESID_ENV_DECIMATE;
-		update_all_envelopes(S);
+	/* Compact Chamberlin/state-variable approximation.  Resonance now feeds
+	 * back through the band state instead of being added to every output mode.
+	 * Two signed 16-bit states prevent the high-Q Bionic Commando sweeps from
+	 * wrapping the old 8-bit pole storage.  Cutoff uses the same 7-bit mapping
+	 * as the previous filter; deriving it here frees the scratch byte needed for
+	 * the wider states and avoids extra persistent SRAM. */
+	high = (s16)(input - low - ((band * (s16)damping) >> 4));
+	band = (s16)(band + ((high * (s16)coeff) >> 7));
+	low = (s16)(low + ((band * (s16)coeff) >> 7));
+
+	S->filter_low = low;
+	S->filter_band = band;
+
+#if UZESID_FILTER_LPBP_HEADROOM
+	if(mode == 0x30u){
+		/* LP+BP is summed through an analog output stage on the SID. Our
+		 * full-scale digital sum can exceed the 8-bit mix range at high Q; keep
+		 * the low-pass level and give the resonant band path 6 dB of headroom. */
+		out = (s16)(low + (band >> 1));
+	}else
+#endif
+	{
+		if(mode & 0x10u) out += low;
+		if(mode & 0x20u) out += band;
+		if(mode & 0x40u) out += high;
 	}
+	return out;
+}
+
+static inline s8 sid_filter_clamp(s16 sample){
+	if(sample > 127)
+		return 127;
+	if(sample < -128)
+		return -128;
+	return (s8)sample;
+}
+#endif
+
+static s8 calc_sid_sample(osid_t *S){
+	s8 v0;
+	s8 v1;
+	s8 v2;
+#if UZESID_FILTER
+	u8 route;
+	u8 control;
+	s16 direct;
+	s16 filtered;
+	s16 filter_input;
+#endif
 
 	/* Exactly three SID voices: explicit calls avoid loop/index arithmetic and
 	 * let the compiler keep each voice base address constant. */
-	sum_output = calc_voice_sample(&S->voice[0]);
-	sum_output = (s16)(sum_output + calc_voice_sample(&S->voice[1]));
-	sum_output = (s16)(sum_output + calc_voice_sample(&S->voice[2]));
-	return sum_output;
+	v0 = calc_voice_sample(&S->voice[0]);
+	v1 = calc_voice_sample(&S->voice[1]);
+	v2 = calc_voice_sample(&S->voice[2]);
+#if UZESID_FILTER
+	if(sid_filter_mode == 0u)
+		return (s8)((s16)v0 + (s16)v1 + (s16)v2);
+	route = (u8)(S->regs[23] & 7u);
+	control = S->regs[24];
+
+	/* Most SIDs do not route a voice through the filter.  Preserve the old
+	 * three-add fast path exactly in that common case. */
+	if(route == 0u && !(control & 0x80u))
+		return (s8)((s16)v0 + (s16)v1 + (s16)v2);
+
+	direct = 0;
+	filtered = 0;
+	filter_input = 0;
+	if(route & 1u) filter_input += v0; else direct += v0;
+	if(route & 2u) filter_input += v1; else direct += v1;
+	if(route & 4u) filter_input += v2;
+	else if(!(control & 0x80u)) direct += v2;
+
+	if(route)
+		filtered = sid_filter_sample(S, filter_input, control);
+	return sid_filter_clamp((s16)(direct + filtered));
+#else
+	return (s8)((s16)v0 + (s16)v1 + (s16)v2);
+#endif
 }
 
 static inline u8 q8u(s8 mix){
@@ -647,11 +943,30 @@ static inline u8 q8u(s8 mix){
 	return (u8)((u8)mix ^ 0x80u);
 }
 
+static inline void sid_env_advance_pair(void){
+#if UZESID_SYNTH_DUP == 1u
+	const u8 step = 2u;
+#else
+	const u8 step = 1u;
+#endif
+	/* ADSR is intentionally decimated to ~491 Hz.  Count it once per scheduler
+	 * pair instead of once per audio sample; native mode can move the update by
+	 * at most one 15.72 kHz sample (64 us), while gate writes still force the
+	 * very next pair. */
+	if(sid_env_phase <= step){
+		sid_env_phase = UZESID_ENV_DECIMATE;
+		update_all_envelopes(sid);
+	}else{
+		sid_env_phase = (u8)(sid_env_phase - step);
+	}
+}
+
 static void calc_pairs(u8 *buf, u8 pairs){
 #if UZESID_SYNTH_DUP == 1u
 	/* Native mode still schedules in 7.86 kHz pairs.  Emit two genuine samples
 	 * per 8-bit loop iteration instead of paying a 16-bit loop test 262 times. */
 	while(pairs-- != 0u){
+		sid_env_advance_pair();
 		*buf++ = q8u(calc_sid_sample(sid));
 		*buf++ = q8u(calc_sid_sample(sid));
 	}
@@ -659,7 +974,9 @@ static void calc_pairs(u8 *buf, u8 pairs){
 	/* Default: synthesize at 7.86 kHz, then linearly reconstruct the
 	 * intermediate 15.72 kHz sample. */
 	while(pairs-- != 0u){
-		s8 mix = calc_sid_sample(sid);
+		s8 mix;
+		sid_env_advance_pair();
+		mix = calc_sid_sample(sid);
 		u8 current = q8u(mix);
 		if(!sid_interp_valid){
 			sid_interp_prev = current;
@@ -680,35 +997,6 @@ void cia_th_write(u8 byte){
 	cia_timer = (u16)((cia_timer & 0x00ffu) | ((u16)byte << 8));
 }
 
-void SIDExit(void){
-}
-
-void SIDCalcBuffer(u8 *buf, int count){
-	u16 samples;
-	if(buf == 0 || count <= 0)
-		return;
-	samples = (u16)count;
-	calc_pairs(buf, (u8)(samples >> 1));
-	if(samples & 1u)
-		buf[samples - 1u] = q8u(calc_sid_sample(sid));
-}
-
-void SIDExecute(void){
-	EmulationUpdatePlayAdr();
-	if(play_adr != 0)
-		CPUExecute(play_adr, 0, 0, 0, 1000000);
-}
-
-void SIDSetReplayFreq(int freq){
-	if(freq <= 0)
-		return;
-	cia_timer = (u16)(cycles_per_second / (u32)freq - 1u);
-}
-
-void SIDAdjustSpeed(int percent){
-	(void)percent;
-}
-
 void SIDWriteRegister(u8 reg, u8 val){
 	/* Cached playback already maintains its own register mirror for delta
 	 * decoding. Avoid duplicate range checks and a second register-file store
@@ -722,33 +1010,36 @@ void UzeSID_CopyRegs(u8 *dst, u8 count){
 	for(i = 0; i < count; i++) dst[i] = sid->regs[i];
 }
 
-u64 GetTicks_usec(void){
-	return 0;
-}
-
-void Delay_usec(u32 usec){
-	(void)usec;
-}
-
 /* ---- player runtime ---- */
 static void player_apply_init(const UzesidPlayer *pl){
 	u8 i;
 
-	if(pl == 0 || pl->sink.write_reg == 0)
+	if(pl == 0)
+		return;
+#if defined(UZESID_DIRECT_SID_ONLY) && (UZESID_DIRECT_SID_ONLY)
+	SIDReset(0);
+	SIDBeginRegisterBatch();
+	for(i = 0; i < UZESID_UZSD_INIT_REG_COUNT; i++){
+		if(i != 24u)
+			SIDWriteRegister(i, pl->stream.header.init_regs[i]);
+	}
+	SIDWriteRegister(24u, pl->stream.header.init_regs[24]);
+	SIDEndRegisterBatch();
+#else
+	if(pl->sink.write_reg == 0)
 		return;
 	if(pl->sink.reset != 0)
 		pl->sink.reset(pl->sink.user);
 	if(pl->sink.begin_batch != 0)
 		pl->sink.begin_batch(pl->sink.user);
-	for(i = 0; i < UZESID_UZSD_INIT_REG_COUNT; i++)
-	{
-		if(i == 24)
-			continue;
-		pl->sink.write_reg(pl->sink.user, i, pl->stream.header.init_regs[i]);
+	for(i = 0; i < UZESID_UZSD_INIT_REG_COUNT; i++){
+		if(i != 24u)
+			pl->sink.write_reg(pl->sink.user, i, pl->stream.header.init_regs[i]);
 	}
-	pl->sink.write_reg(pl->sink.user, 24, pl->stream.header.init_regs[24]);
+	pl->sink.write_reg(pl->sink.user, 24u, pl->stream.header.init_regs[24]);
 	if(pl->sink.end_batch != 0)
 		pl->sink.end_batch(pl->sink.user);
+#endif
 }
 
 /* Schedule SID register ticks on 131 evenly spaced boundaries per frame.
@@ -776,13 +1067,19 @@ int UzesidPlayerRestart(UzesidPlayer *pl){
 
 
 int UzesidPlayerOpenStream(UzesidPlayer *pl, const UzesidUzsdStream *stream, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop){
-	if(pl == 0 || stream == 0 || sink == 0 || sink->write_reg == 0)
+	if(pl == 0 || stream == 0)
 		return -1;
+#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
+	if(sink == 0 || sink->write_reg == 0)
+		return -1;
+#else
+	(void)sink;
+#endif
 	memset(pl, 0, sizeof(*pl));
 	pl->stream = *stream;
 	(void)entry;
-	pl->sink = *sink;
 #if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
+	pl->sink = *sink;
 	pl->direct_sid_sink =
 		(sink->begin_batch == UzesidUzeSidSinkBeginBatch &&
 		 sink->write_reg == UzesidUzeSidSinkWriteReg &&
@@ -803,30 +1100,6 @@ int UzesidPlayerOpenSpiTemp(UzesidPlayer *pl, u32 base_offset, u32 total_size, c
 	if(UzesidUzsdOpenFromSpi(&stream, base_offset, total_size) != 0)
 		return -1;
 	return UzesidPlayerOpenStream(pl, &stream, entry, sink, auto_loop);
-}
-
-int UzesidPlayerOpenCachedEntry(UzesidPlayer *pl, const UzesidUsdc *usdc, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop){
-	UzesidUzsdStream stream;
-	if(pl == 0 || usdc == 0 || entry == 0 || sink == 0 || sink->write_reg == 0)
-		return -1;
-	if(UzesidUzsdOpenFromEntry(&stream, usdc, entry) != 0)
-		return -1;
-	return UzesidPlayerOpenStream(pl, &stream, entry, sink, auto_loop);
-}
-
-int UzesidPlayerOpenCachedByMd5(UzesidPlayer *pl, const UzesidUsdc *usdc, const u8 md5[16], u16 subtune_index, const UzesidSidSink *sink, u8 auto_loop){
-	UzesidUsdcEntry entry;
-	if(pl == 0 || usdc == 0 || md5 == 0 || sink == 0)
-		return -1;
-	if(UzesidUsdcFindEntry(usdc, md5, subtune_index, &entry, 0) != 0)
-		return 1;
-	return UzesidPlayerOpenCachedEntry(pl, usdc, &entry, sink, auto_loop);
-}
-
-void UzesidPlayerStop(UzesidPlayer *pl){
-	if(pl == 0)
-		return;
-	pl->enabled = 0;
 }
 
 #if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
@@ -857,10 +1130,10 @@ static int player_apply_one_tick(UzesidPlayer *pl){
 	int rc;
 
 #if defined(UZESID_DIRECT_SID_ONLY) && (UZESID_DIRECT_SID_ONLY)
-	rc = UzesidUzsdApplyNextTickToSid(&pl->stream, pl->sink.user, &ended);
+	rc = UzesidUzsdApplyNextTickToSid(&pl->stream, &ended);
 #else
 	if(pl->direct_sid_sink)
-		rc = UzesidUzsdApplyNextTickToSid(&pl->stream, pl->sink.user, &ended);
+		rc = UzesidUzsdApplyNextTickToSid(&pl->stream, &ended);
 	else
 		rc = player_apply_generic_tick(pl, &ended);
 #endif
@@ -939,6 +1212,7 @@ int UzesidPlayerStepVideoFrame(UzesidPlayer *pl){
 
 
 /* ---- sid sink ---- */
+#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
 void UzesidUzeSidSinkReset(void *user){
 	(void)user;
 	SIDReset(0);
@@ -967,6 +1241,7 @@ void UzesidUzeSidMakeSink(UzesidSidSink *sink, UzesidUzeSidSinkState *state){
 	sink->write_reg = UzesidUzeSidSinkWriteReg;
 	sink->end_batch = UzesidUzeSidSinkEndBatch;
 }
+#endif
 
 /* ---- player shell ---- */
 #ifndef BAD_MASK_COUNT
@@ -1023,8 +1298,10 @@ typedef struct PlayerState_s {
 	UzesidLidx lidx;
 	UzesidUsdc usdc;
 	UzesidPlayer player;
+#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
 	UzesidSidSink sink;
 	UzesidUzeSidSinkState sink_state;
+#endif
 	UzesidUsdcEntry entry;
 	u32 current_index;
 	u8 db_open;
@@ -1059,13 +1336,15 @@ static u8 ptime_frame;
 FATFS fs;
 u16 oldpad, pad;
 u8 play_state = 0;
+#if UZESID_VOLUME_CONTROL
 u8 masterVolume = 64;
+#endif
 
 #ifndef SONG_TITLE_BUF_LEN
 #define SONG_TITLE_BUF_LEN 64
 #endif
 #ifndef SONG_TITLE_VISIBLE_CHARS
-#define SONG_TITLE_VISIBLE_CHARS 20
+#define SONG_TITLE_VISIBLE_CHARS 18
 #endif
 #ifndef SONG_TITLE_HOLD_START
 #define SONG_TITLE_HOLD_START 120
@@ -1078,6 +1357,9 @@ u8 masterVolume = 64;
 #endif
 
 static char g_song_title[SONG_TITLE_BUF_LEN];
+static const char g_sid_load_failed[] PROGMEM = "SID LOAD FAILED";
+static const char g_insufficient_spi_ram[] PROGMEM = "INSUFFICIENT SPI RAM";
+static const char g_subtune_not_cached[] PROGMEM = "SUBTUNE NOT CACHED";
 static u8 g_song_title_len;
 static u8 g_song_title_scroll;
 static u8 g_song_title_hold;
@@ -1104,8 +1386,10 @@ static void CacheSavePump(void);
 static void CacheSaveAbort(u8 error);
 #endif
 static u8 ReopenDbFile(void);
+#if UZESID_EEPROM_PREFS
 static void LoadPreferences(void);
 static void SavePreferences(void);
+#endif
 static u8 ButtonHit(u8 x, u8 y, u8 w, u8 h);
 static void PollPad(void);
 static void ClearLoadedState(void);
@@ -1117,6 +1401,8 @@ static void PrintSongTitle(u8 x, u8 y, u8 len);
 static void UpdateSongTitleScroll(void);
 static void SpiRamWriteStringEntry(u32 pos, const char *src);
 static void SpiRamReadStringEntry(u32 pos, char *dst);
+static void StopToLoadError(u8 error);
+static void ClearBrowserPreview(void);
 
 /* Prebuilt-cache paths for bundled diagnostic and test SIDs.  Matching a
  * known filename lets the player open its MD5/subtune entry before loading or
@@ -1273,6 +1559,22 @@ static void BuildSongTitle(const UzesidUsdcEntry *entry){
 static void PrintSongTitle(u8 x, u8 y, u8 len){
 	u8 i;
 	u8 cycle_len;
+	/* Keep decimal conversion in the kernel. Print the total first so the
+	 * current-song field can overwrite its leading blanks; this keeps 1..99
+	 * totals compact (5/9, 5/10) without a second decimal formatter. */
+	{
+		u8 shift = (number_of_songs < 100);
+		u8 one_digit = (number_of_songs < 10);
+		PrintByte((u8)(6u - (shift << 1) - one_digit), y, (u8)number_of_songs, 0);
+		PrintByte(2, y, (u8)(current_song + 1), 0);
+		if(shift){
+			u16 row = (u16)y * VRAM_TILES_H;
+			vram[row] = vram[row + 1u];
+			vram[row + 1u] = vram[row + 2u];
+			vram[row + 2u] = RAM_TILES_COUNT;
+		}
+		UMPrintChar((u8)(3u - shift), y, '/');
+	}
 	if(g_song_title_len == 0){
 		for(i = 0; i < len; i++)
 			SetTile(x + i, y, 0);
@@ -1334,24 +1636,46 @@ static void SilenceBuffer(void){
  * exact operation without adding WaitVsync calls inside Petit FatFs access. */
 void LoadProgress(u8 stage){
 	SilenceBuffer();
+	/* These stages are blocking and infrequent. Clearing the status row once
+	 * lets the flash-resident labels omit dozens of padding spaces. */
+	memset(vram, RAM_TILES_COUNT, VRAM_TILES_H);
 	switch(stage){
-		case 0: UMPrint(0, 1, PSTR("READING SID HEADER...         ")); break;
-		case 1: UMPrint(0, 1, PSTR("LOADING SID DATA...           ")); break;
-		case 2: UMPrint(0, 1, PSTR("HASHING SID FILE...           ")); break;
-		case 3: UMPrint(0, 1, PSTR("RUNNING SID INIT...           ")); break;
-		case 4: UMPrint(0, 1, PSTR("CHECKING SONG CACHE...        ")); break;
-		case 5:
-			UMPrint(0, 0, PSTR("PRE-EMULATING                 "));
-			break;
-		default: UMPrint(0, 0, PSTR("STARTING CACHED PLAYBACK...   ")); break;
+		case 0: UMPrint(0, 0, PSTR("READING SID HEADER...")); break;
+		case 1: UMPrint(0, 0, PSTR("LOADING SID DATA...")); break;
+		case 2: UMPrint(0, 0, PSTR("HASHING SID FILE...")); break;
+		case 3: UMPrint(0, 0, PSTR("RUNNING SID INIT...")); break;
+		case 4: UMPrint(0, 0, PSTR("CHECKING SONG CACHE...")); break;
+		case 5: UMPrint(0, 0, PSTR("PRE-EMULATING")); break;
+		default: break;
 	}
+}
+
+static void StopToLoadError(u8 error){
+	SilenceBuffer();
+	sp.loaded = 0;
+	sp.source = UZESID_SRC_NONE;
+	play_state = PS_DRAWN;
+	sp.redraw = 0;
+	g_song_title_len = 0;
+	memset(vram, RAM_TILES_COUNT, VRAM_TILES_H);
+	if(error == 3u)
+		UMPrint(0, 0, g_insufficient_spi_ram);
+	else if(error == 7u)
+		UMPrint(0, 0, g_subtune_not_cached);
+	else
+		UMPrint(0, 0, g_sid_load_failed);
+}
+
+static void ClearBrowserPreview(void){
+	memset(vram, RAM_TILES_COUNT, VRAM_TILES_H * 2u);
+	UMPrint(0, 0, PSTR("Title:"));
 }
 
 void CaptureProgress(u32 captured_ticks, u32 total_ticks){
 	u8 percent = 0;
 	/* Pre-emulation needs only one visible tile row.  Keeping the SPI usage
 	 * diagnostics off-screen saves eight rendered scanlines during capture. */
-	UMPrint(0, 0, PSTR("PRE-EMULATING       %           "));
+	UMPrint(0, 0, PSTR("PRE-EMULATING     %             "));
 	if(total_ticks != 0u)
 		percent = (u8)((captured_ticks * 100UL) / total_ticks);
 	PrintByte(17, 0, percent, 0);
@@ -1379,6 +1703,8 @@ static void ApplyUiMetadata(const UzesidUsdcEntry *entry, u8 source){
 		return;
 	sp.entry = *entry;
 	sp.source = source;
+	number_of_songs = entry->subtune_count ? entry->subtune_count : 1;
+	current_song = entry->subtune_index;
 	BuildSongTitle(entry);
 }
 
@@ -1423,7 +1749,13 @@ static void RedrawShell(void){
 		UMPrint(5, 2, PSTR("CACHE SAVE FAILED   "));
 	else
 #endif
-		PrintSongTitle((CONT_BAR_X / 8), (CONT_BAR_Y / 8) + 2, SONG_TITLE_VISIBLE_CHARS);
+		PrintSongTitle((CONT_BAR_X / 8) + 2, (CONT_BAR_Y / 8) + 2, SONG_TITLE_VISIBLE_CHARS);
+#if UZESID_FILTER
+	/* The control map starts at x=5, leaving the first tiles free. Font tiles
+	 * are ASCII-32, so F0..F5 can be written directly with almost no UI cost. */
+	vram[1] = (u8)(RAM_TILES_COUNT + ('F' - 32));
+	vram[2] = (u8)(RAM_TILES_COUNT + ('0' - 32) + sid_filter_mode);
+#endif
 	UMPrint(PTIME_X, PTIME_Y, PSTR("  :  :  "));
 	play_state |= PS_DRAWN;
 }
@@ -1450,7 +1782,9 @@ static u8 OpenDb(void){
 	sp.lidx_ok = 0;
 	sp.usdc_ok = 0;
 	sp.open_error = 0;
+#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
 	UzesidUzeSidMakeSink(&sp.sink, &sp.sink_state);
+#endif
 	res = pf_open(UZESID_ROM_FILENAME);
 	if(res != FR_OK)
 		return 1;
@@ -1476,34 +1810,6 @@ static u8 OpenDb(void){
 	}
 	sp.redraw = 1;
 	return 0;
-}
-
-static u8 ReadLiveEntryByOrdinal(u16 ordinal, u32 *entry_index, UzesidUsdcEntry *entry){
-	u32 i;
-	u16 live = 0;
-
-	if(!sp.usdc_ok || entry == 0)
-		return 1;
-	for(i = 0; i < sp.usdc.header.dir_entry_count; i++){
-		if(UzesidUsdcReadEntry(&sp.usdc, i, entry) != 0)
-			continue;
-		if(entry->state != UZESID_USDC_ENTRY_LIVE || entry->type != UZESID_USDC_ENTRY_TYPE_USD)
-			continue;
-		if(live == ordinal){
-			if(entry_index != 0)
-				*entry_index = i;
-			return 0;
-		}
-		live++;
-	}
-	return 1;
-}
-static u16 GetLiveCount(void){
-	if(!sp.usdc_ok)
-		return 0;
-	if(sp.usdc.header.live_entries > 65535UL)
-		return 65535;
-	return (u16)sp.usdc.header.live_entries;
 }
 
 static void SpiWriteAt(u32 ofs, const u8 *src, u16 len){
@@ -1532,9 +1838,11 @@ static u8 CopyDbEntryToTemp(const UzesidUsdcEntry *entry){
 	u8 x;
 	if(entry == 0 || entry->usd_size < UZESID_UZSD_HEADER_SIZE)
 		return 1;
-	if(g_detected_ram <= UZESID_TEMP_SPI_OFS)
-		return 2;
-	capacity = g_detected_ram - UZESID_TEMP_SPI_OFS;
+	/* Database playback does not need the emulated C64 image in bank 0.
+	 * Use the complete detected SPI RAM for a prebuilt UZSD stream instead of
+	 * wasting the first 64 KiB + scratch area reserved only during raw SID
+	 * pre-emulation.  This is especially important on 128/256 KiB hardware. */
+	capacity = g_detected_ram - UZESID_SELECTED_PATH_SIZE;
 	if(entry->usd_size > capacity)
 		return 3;
 
@@ -1546,14 +1854,10 @@ static u8 CopyDbEntryToTemp(const UzesidUsdcEntry *entry){
 	if(pf_lseek(file_offset) != FR_OK)
 		return 4;
 
-	SetRenderingParameters(33, 16);
-	for(x = 0; x < 32u; x++){
+	SetRenderingParameters(33, 8);
+	for(x = 0; x < 32u; x++)
 		SetTile(x, 0, 0);
-		SetTile(x, 1, 0);
-	}
 	UMPrint(0, 0, PSTR("LOADING PREBUILT CACHE..."));
-	UMPrint(0, 1, PSTR("COPIED:       K"));
-	PrintLong(8, 1, 0);
 
 	while(offset < entry->usd_size){
 		u16 chunk = (u16)((entry->usd_size - offset) > 512UL ?
@@ -1561,26 +1865,32 @@ static u8 CopyDbEntryToTemp(const UzesidUsdcEntry *entry){
 		if(pf_read(g_uzesid_workbuf, chunk, &br) != FR_OK || br != chunk)
 			return 5;
 		while(rcv_spi() != 0xFF);
-		SpiWriteAt(UZESID_TEMP_SPI_OFS + offset, g_uzesid_workbuf, chunk);
+		SpiWriteAt(offset, g_uzesid_workbuf, chunk);
 		offset += chunk;
-		if((offset & 0x3fffUL) == 0u || offset == entry->usd_size){
-			PrintLong(8, 1, offset >> 10);
+		if((offset & 0x3fffUL) == 0u || offset == entry->usd_size)
 			WaitVsync(1);
-		}
 	}
 	return 0;
 }
 
 UZESID_NOINLINE static u8 LoadEntryDirect(u32 entry_index, const UzesidUsdcEntry *entry, u8 source){
+	u8 rc;
 	if(entry == 0)
 		return 1;
 	/* entry normally points at the global sp.entry.  Keeping a second 128-byte
 	 * copy on the AVR stack during SD and SPI calls needlessly reduced the
 	 * interrupt margin and could corrupt VRAM on deep Petit FatFs paths. */
-	if(CopyDbEntryToTemp(entry) != 0)
-		return 2;
-	if(UzesidPlayerOpenSpiTemp(&sp.player, UZESID_TEMP_SPI_OFS, entry->usd_size,
-			entry, &sp.sink, 1) != 0)
+	rc = CopyDbEntryToTemp(entry);
+	if(rc != 0)
+		return (rc == 3u) ? 3u : 2u;
+	if(UzesidPlayerOpenSpiTemp(&sp.player, 0, entry->usd_size,
+			entry,
+#if defined(UZESID_DIRECT_SID_ONLY) && (UZESID_DIRECT_SID_ONLY)
+			0,
+#else
+			&sp.sink,
+#endif
+			1) != 0)
 		return 3;
 	sp.current_index = entry_index;
 	sp.loaded = 1;
@@ -1716,10 +2026,9 @@ static u8 LoadTempCurrent(void){
 	}else{
 		song_length_ms = 180000UL;
 	}
-	if(g_detected_ram <= UZESID_TEMP_SPI_OFS)
+	if(g_detected_ram <= UZESID_TEMP_SPI_OFS + UZESID_SELECTED_PATH_SIZE)
 		return 1;
-	capacity = g_detected_ram - UZESID_TEMP_SPI_OFS;
-	SetRenderingParameters(33, 8);
+	capacity = g_detected_ram - UZESID_TEMP_SPI_OFS - UZESID_SELECTED_PATH_SIZE;
 	LoadProgress(5);
 	if(!UzesidCaptureCurrentSongToSpi(UZESID_TEMP_SPI_OFS, capacity,
 			song_length_ms, &total_size, &sp.entry.length_ms, &tick_hz))
@@ -1729,7 +2038,13 @@ static u8 LoadTempCurrent(void){
 	/* Read the serialized flags before database writeback so the persistent
 	 * directory records truncation correctly. */
 	if(UzesidPlayerOpenSpiTemp(&sp.player, UZESID_TEMP_SPI_OFS, total_size,
-			&sp.entry, &sp.sink, 1) != 0)
+			&sp.entry,
+#if defined(UZESID_DIRECT_SID_ONLY) && (UZESID_DIRECT_SID_ONLY)
+			0,
+#else
+			&sp.sink,
+#endif
+			1) != 0)
 		return 2;
 	sp.entry.flags = sp.player.stream.header.flags;
 	sp.current_index = UZESID_INVALID_INDEX;
@@ -1750,7 +2065,7 @@ static u8 LoadTempCurrent(void){
 		 * silence, so a newly captured song cannot start and stutter while
 		 * the SD card is still being updated. */
 		SilenceBuffer();
-		UMPrint(0, 0, PSTR("SAVING CACHE      %             "));
+		UMPrint(0, 0, PSTR("SAVING CACHE    %               "));
 		while(SP_SAVE_STATE != UZESID_SAVE_IDLE){
 			u8 percent;
 			CacheSavePump();
@@ -1773,7 +2088,7 @@ static u8 LoadTempCurrent(void){
 	ResetClock();
 	play_state = PS_LOADED | PS_PLAYING;
 	sp.redraw = 1;
-	LoadProgress(6);
+	/* Playback is ready; the normal shell redraw replaces the loader row. */
 	if(sp.entry.flags & UZESID_UZSD_FLAG_TRUNCATED){
 		UMPrint(0, 2, PSTR("SPI RAM FULL; CAPTURE WILL LOOP"));
 		WaitVsync(30);
@@ -1781,33 +2096,43 @@ static u8 LoadTempCurrent(void){
 	return 0;
 }
 
-static u8 LoadEntryByOrdinal(u16 ordinal){
+static u8 LoadCachedSubtune(u16 subtune, u8 source){
+	u8 md5[16];
 	u32 entry_index;
+	u8 rc;
 
-	if(ReadLiveEntryByOrdinal(ordinal, &entry_index, &sp.entry) != 0)
-		return 1;
-	return LoadEntryDirect(entry_index, &sp.entry, UZESID_SRC_CACHE);
+	memcpy(md5, sp.entry.md5, sizeof(md5));
+	rc = UzesidUsdcFindEntry(&sp.usdc, md5, subtune, &sp.entry, &entry_index);
+	if(rc != 0)
+		return 7;
+	if(sp.entry.usd_size > g_detected_ram - UZESID_SELECTED_PATH_SIZE)
+		return 3;
+	return LoadEntryDirect(entry_index, &sp.entry, source);
 }
-static u8 FindOrdinalByEntryIndex(u32 entry_index, u16 *ordinal_out){
-	u32 i;
-	u16 live = 0;
 
-	if(!sp.usdc_ok)
-		return 1;
-	for(i = 0; i < sp.usdc.header.dir_entry_count; i++){
-		if(UzesidUsdcReadEntry(&sp.usdc, i, &sp.entry) != 0)
-			continue;
-		if(sp.entry.state != UZESID_USDC_ENTRY_LIVE || sp.entry.type != UZESID_USDC_ENTRY_TYPE_USD)
-			continue;
-		if(i == entry_index){
-			if(ordinal_out != 0)
-				*ordinal_out = live;
-			return 0;
+/* The cache browser presents one row per SID (subtune zero).  A 128 KiB
+ * machine may not fit that first stream even though later subtunes do.
+ * Start on the first cached subtune that physically fits instead of making
+ * the whole SID appear unloadable. */
+static u8 LoadFirstFittingCachedSubtune(u32 entry_index){
+	u8 md5[16];
+	u16 count = sp.entry.subtune_count ? sp.entry.subtune_count : 1u;
+	u16 subtune;
+	u8 rc;
+
+	memcpy(md5, sp.entry.md5, sizeof(md5));
+	for(subtune = 0; subtune < count; subtune++){
+		if(subtune != 0u){
+			rc = UzesidUsdcFindEntry(&sp.usdc, md5, subtune, &sp.entry, &entry_index);
+			if(rc != 0)
+				continue;
 		}
-		live++;
+		if(sp.entry.usd_size <= g_detected_ram - UZESID_SELECTED_PATH_SIZE)
+			return LoadEntryDirect(entry_index, &sp.entry, UZESID_SRC_CACHE);
 	}
-	return 1;
+	return 3;
 }
+
 static void RestartSID(void){
 	if(!sp.loaded)
 		return;
@@ -1878,7 +2203,7 @@ UZESID_NOINLINE static void RenderSID(void){
 		u8 prev_scroll = g_song_title_scroll;
 		UpdateSongTitleScroll();
 		if(g_song_title_scroll != prev_scroll)
-			PrintSongTitle((CONT_BAR_X / 8), (CONT_BAR_Y / 8) + 2, SONG_TITLE_VISIBLE_CHARS);
+			PrintSongTitle((CONT_BAR_X / 8) + 2, (CONT_BAR_Y / 8) + 2, SONG_TITLE_VISIBLE_CHARS);
 	}
 
 	/* Text conversion and VRAM writes are unnecessary at 60 Hz.  Ten updates
@@ -2014,7 +2339,7 @@ UZESID_NOINLINE static void CacheSelectWindow(void){
 	SilenceBuffer();
 	ClearVram();
 	SetRenderingParameters(33, SCREEN_TILES_V * TILE_HEIGHT);
-	UMPrint(0, 0, PSTR("INDEXING CACHED SIDS...        "));
+	UMPrint(0, 0, PSTR("INDEXING CACHED SIDS..."));
 	WaitVsync(1);
 	/* The initial sequential directory pass both counts distinct SIDs and
 	 * fills the first visible page.  Later page changes stop after ten rows. */
@@ -2045,9 +2370,7 @@ UZESID_NOINLINE static void CacheSelectWindow(void){
 			if(last_row != 0xffu)
 				BrowserInvertRow((u8)(4u + last_row), 0);
 			last_row = row;
-			UMPrint(0, 0, PSTR("Title:                         "));
-			UMPrint(0, 1, PSTR("                              "));
-			UMPrint(0, 2, PSTR("                              "));
+			ClearBrowserPreview();
 			if(row != 0xffu){
 				(void)CacheBrowserReadRow(row, &title);
 				UMPrintRamClip(7, 0, title, UZESID_BROWSER_PREVIEW_WIDTH);
@@ -2081,8 +2404,13 @@ UZESID_NOINLINE static void CacheSelectWindow(void){
 				}
 			}else if(row != 0xffu && ButtonHit(5, 4, 20, UZESID_LIST_ROWS)){
 				u32 entry_index = CacheBrowserReadRow(row, 0);
+				u8 error = 1u;
 				if(UzesidUsdcReadEntry(&sp.usdc, entry_index, &sp.entry) == 0)
-					(void)LoadEntryDirect(entry_index, &sp.entry, UZESID_SRC_CACHE);
+					error = LoadFirstFittingCachedSubtune(entry_index);
+				if(error != 0u){
+					StopToLoadError(error);
+					WaitVsync(120);
+				}
 				break;
 			}
 		}
@@ -2098,8 +2426,7 @@ UZESID_NOINLINE static void CacheSelectWindow(void){
 }
 
 static u8 LoadAdjacent(s8 dir){
-	u16 total;
-	u16 ord;
+	s16 target;
 	if(!sp.loaded)
 		return 1;
 	/* This call is blocking, but the audio ISR continues consuming the last
@@ -2107,32 +2434,24 @@ static u8 LoadAdjacent(s8 dir){
 	 * copy, raw load, or pre-emulation so old or partial audio cannot repeat
 	 * while Previous/Next is still loading. */
 	SilenceBuffer();
-	if(sp.source == UZESID_SRC_TEMP){
-		char path[32];
-		s16 target;
-		if(number_of_songs <= 1)
-			return 1;
-		if(dir < 0)
-			target = (current_song == 0) ? (s16)(number_of_songs - 1) : (s16)(current_song - 1);
-		else
-			target = (current_song + 1 >= number_of_songs) ? 0 : (s16)(current_song + 1);
-		SpiRamReadStringEntry(UZESID_SELECTED_PATH_OFS, path);
-		if(path[0] == 0)
-			return 1;
-		UMPrint(0, 1, PSTR("Loading subtune...            "));
-		WaitVsync(1);
-		return ImportRawSid(path, target);
-	}
-	total = GetLiveCount();
-	if(total == 0)
-		return 1;
-	if(FindOrdinalByEntryIndex(sp.current_index, &ord) != 0)
+	if(number_of_songs <= 1)
 		return 1;
 	if(dir < 0)
-		ord = (ord == 0) ? (u16)(total - 1) : (u16)(ord - 1);
+		target = (current_song == 0) ? (s16)(number_of_songs - 1) : (s16)(current_song - 1);
 	else
-		ord = (u16)((ord + 1 >= total) ? 0 : (ord + 1));
-	return LoadEntryByOrdinal(ord);
+		target = (current_song + 1 >= number_of_songs) ? 0 : (s16)(current_song + 1);
+
+	if(sp.source == UZESID_SRC_TEMP){
+		char path[32];
+		u8 bank = (u8)(g_detected_ram >> 16) - 1u;
+		SpiRamReadInto(bank, UZESID_SELECTED_PATH_ADDR, path, 32);
+		if(path[0] == 0)
+			return 1;
+		return ImportRawSid(path, target);
+	}
+	if(sp.source == UZESID_SRC_CACHE)
+		return LoadCachedSubtune((u16)target, UZESID_SRC_CACHE);
+	return 1;
 }
 
 int main(void){
@@ -2150,11 +2469,18 @@ int main(void){
 	do{
 		WaitVsync(1);
 	}while(DDRC != 255);
+#if UZESID_EEPROM_PREFS
 	LoadPreferences();
+#else
+	DDRC = DEFAULT_COLOR_MASK;
+#endif
 #if (ENABLE_MIXER == 1)
 	SetMasterVolume(255);
 #endif
 
+	/* UzeMOD relies on the bootloader having left both SPI chip selects idle.
+	 * Establish the shared-bus state explicitly instead of depending on that
+	 * previous pin configuration. */
 	for(i = 0; i < 10; i++){
 		res = pf_mount(&fs);
 		if(res == FR_OK){
@@ -2169,10 +2495,8 @@ int main(void){
 		goto MAIN_FAIL;
 	}
 
-	/* Match the known-good UzeMOD hardware sequence: do not clock the shared
-	 * SPI bus before SpiRamInitGetSize() has configured PA4 as the RAM CS.
-	 * Keep the SD card explicitly deselected while the RAM probe runs. */
-	SD_DESELECT();
+	/* UzeMOD's hardware-proven sequence: mount SD first, then let the SPI-RAM
+	 * driver's own initializer configure and probe PA4. */
 	bank_count = SpiRamInitGetSize();
 	if(!bank_count){
 		UMPrint(3, 3, PSTR("ERROR: No SPI RAM"));
@@ -2194,7 +2518,9 @@ int main(void){
 	SIDReset(0);
 	memset(&sp, 0, sizeof(sp));
 	sp.current_index = UZESID_INVALID_INDEX;
+#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
 	UzesidUzeSidMakeSink(&sp.sink, &sp.sink_state);
+#endif
 	ClearLoadedState();
 	WaitVsync(20);
 
@@ -2438,7 +2764,8 @@ UZESID_NOINLINE static void PlayerInterface(void){
 	if(newclick){
 		if(play_state & PS_LOADED){
 			if(btn == 0){
-				(void)LoadAdjacent(-1);
+				u8 rc = LoadAdjacent(-1);
+				if(rc != 0u) StopToLoadError(rc);
 			}else if(btn == 1){
 				RestartSID();
 			}else if(btn == 2){
@@ -2449,7 +2776,8 @@ UZESID_NOINLINE static void PlayerInterface(void){
 			}else if(btn == 3 || btn == 4){
 				play_state = PS_LOADED | PS_DRAWN | PS_PLAYING;
 			}else if(btn == 5){
-				(void)LoadAdjacent(1);
+				u8 rc = LoadAdjacent(1);
+				if(rc != 0u) StopToLoadError(rc);
 			}
 		}
 		if(btn == 6 || btn == 7){
@@ -2466,7 +2794,29 @@ UZESID_NOINLINE static void PlayerInterface(void){
 			WaitVsync(1);
 			play_state &= (u8)~PS_DRAWN;
 			sp.redraw = 1;
-		}else if(btn == 8){
+		}
+#if UZESID_FILTER
+		else if(btn == 8 || btn == 9){
+			u8 next_mode = sid_filter_mode;
+			if(btn == 8){
+				if(next_mode)
+					next_mode--;
+			}else if(next_mode < 5u){
+				next_mode++;
+			}
+			if(next_mode != sid_filter_mode){
+				u8 d;
+				sid_filter_mode = next_mode;
+				d = (u8)(20u + (sid_filter_mode << 2) - (sid->regs[23] >> 4));
+				sid_filter_damping = (d > SID_FILTER_DAMPING_MAX) ? SID_FILTER_DAMPING_MAX : d;
+				/* Never resume a stale resonant trajectory after changing modes. */
+				sid->filter_low = 0;
+				sid->filter_band = 0;
+				sp.redraw = 1u;
+			}
+		}
+#elif UZESID_VOLUME_CONTROL
+		else if(btn == 8){
 			if(masterVolume){
 				masterVolume--;
 				update_sid_gains(sid);
@@ -2476,7 +2826,9 @@ UZESID_NOINLINE static void PlayerInterface(void){
 				masterVolume++;
 				update_sid_gains(sid);
 			}
-		}else if(btn == 10){
+		}
+#endif
+		else if(btn == 10){
 			do {
 				DDRC--;
 			} while(UZESID_COLOR_MASK_INVALID(DDRC));
@@ -2484,9 +2836,12 @@ UZESID_NOINLINE static void PlayerInterface(void){
 			do {
 				DDRC++;
 			} while(UZESID_COLOR_MASK_INVALID(DDRC));
-		}else if(btn == 12){
+		}
+#if UZESID_EEPROM_PREFS
+		else if(btn == 12){
 			SavePreferences();
 		}
+#endif
 	}
 	if(lastbtn == 4 && (pad & (BTN_Y | BTN_MOUSE_LEFT)))
 		sp.fast_forward = 2;
@@ -2499,19 +2854,24 @@ static u8 ButtonHit(u8 x, u8 y, u8 w, u8 h){
 	return 1;
 }
 
+#if UZESID_EEPROM_PREFS
 static void LoadPreferences(void){
 	struct EepromBlockStruct ebs;
 	ebs.id = UZENET_EEPROM_ID1;
 	if(EepromReadBlock(ebs.id, &ebs) == 0){
 		DDRC = ebs.data[UZESID_PREFS_COLOR_INDEX];
+#if UZESID_VOLUME_CONTROL
 		if(ebs.data[UZESID_PREFS_MARKER_INDEX] == UZESID_PREFS_MARKER &&
 		   ebs.data[UZESID_PREFS_VOLUME_INDEX] <= 64)
 			masterVolume = ebs.data[UZESID_PREFS_VOLUME_INDEX];
 		else
 			masterVolume = 64;
+#endif
 	}else{
 		DDRC = DEFAULT_COLOR_MASK;
+#if UZESID_VOLUME_CONTROL
 		masterVolume = 64;
+#endif
 	}
 }
 
@@ -2522,11 +2882,14 @@ static void SavePreferences(void){
 		for(u8 i = 0; i < 30; i++)
 			ebs.data[i] = 0;
 	}
+#if UZESID_VOLUME_CONTROL
 	ebs.data[UZESID_PREFS_MARKER_INDEX] = UZESID_PREFS_MARKER;
 	ebs.data[UZESID_PREFS_VOLUME_INDEX] = masterVolume;
+#endif
 	ebs.data[UZESID_PREFS_COLOR_INDEX] = DDRC;
 	EepromWriteBlock(&ebs);
 }
+#endif
 
 static void UMPrintChar(u8 x, u8 y, char c){
 	u8 uc = (u8)c;
@@ -2677,7 +3040,19 @@ static u8 ReopenDbFile(void){
 UZESID_NOINLINE static u8 ImportRawSid(const char *path, s16 requested_song){
 	u32 entry_index;
 	u8 subtune_count;
+	u8 rc;
+	u8 result;
+	u8 need_md5 = 0;
+	u8 prebuilt_missing = 0;
 	s16 target = (requested_song < 0) ? 0 : requested_song;
+
+	/* All raw-SID cache lookup/load/import work is blocking.  Drop to one
+	 * rendered tile row before even probing the cache and hide the cursor so
+	 * the kernel spends the minimum scanline time on video throughout it. */
+	SetRenderingParameters(33, 8);
+	SetSpriteVisibility(0u);
+	LoadProgress(4);
+
 	/* Open bundled prebuilt streams before loading the PSID.  Preserve raw-SID
 	 * context so Previous/Next selects another cached subtune of the same file
 	 * instead of moving through the global cache directory. */
@@ -2693,18 +3068,25 @@ UZESID_NOINLINE static u8 ImportRawSid(const char *path, s16 requested_song){
 			if(find_rc == 0){
 				number_of_songs = subtune_count;
 				current_song = target;
-				UMPrint(0, 0, PSTR("LOADING PREBUILT CACHE...     "));
-				if(LoadEntryDirect(entry_index, &sp.entry, UZESID_SRC_TEMP) == 0)
-					return 0;
+				if(sp.entry.usd_size > g_detected_ram - UZESID_SELECTED_PATH_SIZE){
+					result = 3;
+					goto import_done;
+				}
+				if(LoadEntryDirect(entry_index, &sp.entry, UZESID_SRC_TEMP) == 0){
+					result = 0;
+					goto import_done;
+				}
+			}else{
+				prebuilt_missing = 1;
 			}
 		}
 	}
 #if UZESID_ENABLE_CACHE_WRITE
-	if(SP_SAVE_STATE != UZESID_SAVE_IDLE)
-		return 5;
+	if(SP_SAVE_STATE != UZESID_SAVE_IDLE){
+		result = 6;
+		goto import_done;
+	}
 #endif
-	u8 rc;
-	u8 need_md5 = 0;
 
 	/* Open the database headers before the SID.  Hash when an existing stream
 	 * could match or when writeback is enabled, since the MD5/subtune pair is
@@ -2719,11 +3101,14 @@ UZESID_NOINLINE static u8 ImportRawSid(const char *path, s16 requested_song){
 	 * reserving that buffer on the AVR stack. */
 	LoadProgress(0);
 	if(!LoadPSIDFilePff(path, need_md5 ? sp.entry.md5 : 0, &sp.entry, requested_song)){
+		result = prebuilt_missing ? 7u : 1u;
 		if(g_uzesid_psid_error == UZESID_PSID_ERROR_TOO_LARGE)
-			return 3;
-		if(g_uzesid_psid_error == UZESID_PSID_ERROR_TRUNCATED)
-			return 4;
-		return 1;
+			result = 3;
+		else if(g_uzesid_psid_error == UZESID_PSID_ERROR_TRUNCATED)
+			result = 4;
+		else if(g_uzesid_psid_error == UZESID_PSID_ERROR_RSID)
+			result = 5;
+		goto import_done;
 	}
 	if(!need_md5)
 		memset(sp.entry.md5, 0, sizeof(sp.entry.md5));
@@ -2734,15 +3119,22 @@ UZESID_NOINLINE static u8 ImportRawSid(const char *path, s16 requested_song){
 		 * UZESID.UZE before using its decoded directory offsets. */
 		if(ReopenDbFile() == 0 && sp.usdc_ok){
 			rc = UzesidUsdcFindEntry(&sp.usdc, sp.entry.md5, (u16)current_song, &sp.entry, &entry_index);
-			if(rc == 0 && LoadEntryDirect(entry_index, &sp.entry, UZESID_SRC_TEMP) == 0)
-				return 0;
+			if(rc == 0 && LoadEntryDirect(entry_index, &sp.entry, UZESID_SRC_TEMP) == 0){
+				result = 0;
+				goto import_done;
+			}
 		}
 	}
 
 	/* No persistent cache entry exists. Pre-emulate once into the second
 	 * SPI-RAM bank, then use the lightweight register-stream player. */
 	rc = LoadTempCurrent();
-	return (rc == 0) ? 0 : 2;
+	result = (rc == 0) ? 0 : 2;
+
+import_done:
+	SetRenderingParameters(33, 24);
+	SetSpriteVisibility(1u);
+	return result;
 }
 
 UZESID_NOINLINE static void RawSidSelectWindow(void){
@@ -2787,9 +3179,7 @@ UZESID_NOINLINE static void RawSidSelectWindow(void){
 		}
 		if(cur_ord != last_ord){
 			last_ord = cur_ord;
-			UMPrint(0, 0, PSTR("Title:                         "));
-			UMPrint(0, 1, PSTR("                              "));
-			UMPrint(0, 2, PSTR("                              "));
+			ClearBrowserPreview();
 			if(cur_ord != 0xFFFFu){
 				SpiRamReadStringEntry(UZESID_RAWLIST_BASE + (u32)cur_ord * 32UL, name);
 				if(ReadSidMetaTitle(name, sp.entry.title) == 0)
@@ -2799,13 +3189,17 @@ UZESID_NOINLINE static void RawSidSelectWindow(void){
 		}
 		}
 		if(import_error == 1)
-			UMPrint(0, 1, PSTR("SID LOAD FAILED               "));
+			UMPrint(0, 1, g_sid_load_failed);
 		else if(import_error == 2)
-			UMPrint(0, 1, PSTR("SID IMPORT FAILED             "));
+			UMPrint(0, 1, PSTR("SID IMPORT FAILED"));
 		else if(import_error == 3)
-			UMPrint(0, 1, PSTR("SID DATA EXCEEDS 64K RAM      "));
+			UMPrint(0, 1, g_insufficient_spi_ram);
 		else if(import_error == 4)
-			UMPrint(0, 1, PSTR("SID FILE IS TRUNCATED         "));
+			UMPrint(0, 1, PSTR("SID FILE IS TRUNCATED"));
+		else if(import_error == 5)
+			UMPrint(0, 1, PSTR("RSID/REAL SID NOT SUPPORTED"));
+		else if(import_error == 7)
+			UMPrint(0, 1, g_subtune_not_cached);
 		if(click){
 			if(ButtonHit(4, SCREEN_TILES_V - 1, 6, 1)){
 				break;
@@ -2816,12 +3210,18 @@ UZESID_NOINLINE static void RawSidSelectWindow(void){
 			}else if(ButtonHit(5, 4, 20, UZESID_LIST_ROWS)){
 				u16 ord = (u16)(foff + (line - 4));
 				if(ord < total){
+					u8 bank = (u8)(g_detected_ram >> 16) - 1u;
 					SpiRamReadStringEntry(UZESID_RAWLIST_BASE + (u32)ord * 32UL, name);
-					SpiRamWriteStringEntry(UZESID_SELECTED_PATH_OFS, name);
-					UMPrint(0, 1, PSTR("Loading SID...                "));
-					WaitVsync(1);
+					SpiRamWriteFrom(bank, UZESID_SELECTED_PATH_ADDR, name, 32);
 					import_error = ImportRawSid(name, -1);
 					if(import_error == 0) break;
+					sp.loaded = 0;
+					sp.source = UZESID_SRC_NONE;
+					play_state = 0;
+					sp.redraw = 1;
+					g_song_title_len = 0;
+					last_ord = 0xFFFFu;
+					SetRenderingParameters(33, SCREEN_TILES_V * TILE_HEIGHT);
 				}
 			}
 		}

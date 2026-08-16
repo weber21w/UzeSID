@@ -890,34 +890,6 @@ int UzesidUzsdOpenFromSpi(UzesidUzsdStream *st, u32 base_offset, u32 total_size)
 	return UzesidUzsdOpenFromReader(st, &io, base_offset, total_size);
 }
 
-int UzesidUzsdOpenFromEntry(UzesidUzsdStream *st, const UzesidUsdc *usdc, const UzesidUsdcEntry *entry){
-	if(st == 0 || usdc == 0 || entry == 0)
-		return -1;
-	/* Wrap USDC entry data as a generic absolute reader via UzesidUsdcReadData. */
-	memset(st, 0, sizeof(*st));
-	st->base_offset = 0;
-	st->total_size = entry->usd_size;
-	if(entry->usd_size < UZESID_UZSD_HEADER_SIZE)
-		return -1;
-	u8 raw[UZESID_UZSD_HEADER_SIZE];
-	if(UzesidUsdcReadData(usdc, entry->first_block, 0, raw, (u16)sizeof(raw)) != 0)
-		return -1;
-	if(uzsd_decode_header(&st->header, raw) != 0)
-		return -1;
-	/* Reuse io/base_offset fields through an internal trampoline. */
-	st->io.user = (void *)usdc;
-	st->io.read_at = 0;
-	st->payload_offset = UZESID_UZSD_HEADER_SIZE;
-	st->cur_offset = st->payload_offset;
-	st->data_end = st->payload_offset + st->header.data_size;
-	if(st->data_end > entry->usd_size)
-		return -1;
-	/* Store block info in base_offset/total_size is not enough, so use a private encoding. */
-	st->base_offset = entry->first_block;
-	st->total_size = entry->usd_size;
-	return 0;
-}
-
 #if !defined(UZESID_PLAYBACK_SPI_ONLY) || !(UZESID_PLAYBACK_SPI_ONLY)
 static int uzsd_read_abs_entry_fallback(const UzesidUzsdStream *st, u32 offset_in_uzsd, void *dst, u16 len){
 	const UzesidUsdc *usdc = (const UzesidUsdc *)st->io.user;
@@ -944,8 +916,7 @@ extern void SIDBeginRegisterBatch(void);
 extern void SIDWriteRegister(u8 reg, u8 val);
 extern void SIDEndRegisterBatch(void);
 
-static int uzsd_v4_apply_next_tick_to_sid(UzesidUzsdStream *st, void *sink_user, u8 *ended_out){
-	(void)sink_user;
+static int uzsd_v4_apply_next_tick_to_sid(UzesidUzsdStream *st, u8 *ended_out){
 	u8 batching = 0;
 	for(;;)
 	{
@@ -1006,7 +977,7 @@ static int uzsd_v4_apply_next_tick_to_sid(UzesidUzsdStream *st, void *sink_user,
 	}
 }
 
-int UzesidUzsdApplyNextTickToSid(UzesidUzsdStream *st, void *sink_user, u8 *ended_out){
+int UzesidUzsdApplyNextTickToSid(UzesidUzsdStream *st, u8 *ended_out){
 	u8 op;
 	u8 i;
 
@@ -1031,7 +1002,7 @@ int UzesidUzsdApplyNextTickToSid(UzesidUzsdStream *st, void *sink_user, u8 *ende
 		return 1;
 	}
 	if(st->header.version == UZESID_UZSD_VERSION_V4)
-		return uzsd_v4_apply_next_tick_to_sid(st, sink_user, ended_out);
+		return uzsd_v4_apply_next_tick_to_sid(st, ended_out);
 	if(uzsd_read_u8(st, &op) != 0)
 		return -1;
 
@@ -1051,7 +1022,12 @@ int UzesidUzsdApplyNextTickToSid(UzesidUzsdStream *st, void *sink_user, u8 *ende
 		case UZESID_UZSD_OP_PAIRS:
 		{
 			u8 count;
-			if(uzsd_read_u8(st, &count) != 0 || count > UZESID_UZSD_INIT_REG_COUNT)
+			/* Ordered capture can legitimately contain repeated writes to the
+			 * same SID register within one replay tick, so the event count is not
+			 * limited by the 25-register SID mirror.  The v3 stream stores count
+			 * as a byte and this direct decoder applies events as they are read,
+			 * requiring no temporary event array. */
+			if(uzsd_read_u8(st, &count) != 0)
 				return -1;
 			if(count != 0) SIDBeginRegisterBatch();
 			for(i = 0; i < count; i++)

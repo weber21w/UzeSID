@@ -20,7 +20,6 @@ typedef uint32_t u32;
 #define UZESID_USDC_MAGIC 0x43445355UL /* 'USDC' */
 #define UZESID_USDC_ENTRY_FREE      0
 #define UZESID_USDC_ENTRY_LIVE      1
-#define UZESID_USDC_ENTRY_BUILDING  2
 #define UZESID_USDC_ENTRY_DELETED   3
 #define UZESID_USDC_ENTRY_TYPE_USD  1
 
@@ -239,13 +238,12 @@ typedef struct
 
 int UzesidUzsdOpenFromReader(UzesidUzsdStream *st, const UzesidReader *io, u32 base_offset, u32 total_size);
 int UzesidUzsdOpenFromSpi(UzesidUzsdStream *st, u32 base_offset, u32 total_size);
-int UzesidUzsdOpenFromEntry(UzesidUzsdStream *st, const UzesidUsdc *usdc, const UzesidUsdcEntry *entry);
 int UzesidUzsdRestart(UzesidUzsdStream *st);
 void UzesidUzsdIdlePrefetch(UzesidUzsdStream *st);
 #if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
 int UzesidUzsdNextTick(UzesidUzsdStream *st, UzesidUzsdTick *tick);
 #endif
-int UzesidUzsdApplyNextTickToSid(UzesidUzsdStream *st, void *sink_user, u8 *ended_out);
+int UzesidUzsdApplyNextTickToSid(UzesidUzsdStream *st, u8 *ended_out);
 
 #ifdef __cplusplus
 }

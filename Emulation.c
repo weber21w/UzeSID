@@ -39,18 +39,25 @@ extern FATFS fs;
 u8 g_uzesid_capture_enabled;
 u8 g_uzesid_runtime_scratch[UZESID_RUNTIME_SCRATCH_SIZE];
 #if UZESID_ENABLE_CAPTURE
+/* Once the 49-byte UZSD header has been written to SPI RAM it is dead storage.
+ * Keep the 25-byte previous-register mirror at the far end of the existing
+ * 160-byte runtime scratch arena and reuse everything before it as the ordered
+ * write queue.  This raises the AVR limit from 24 to 67 writes per replay tick
+ * without adding a byte of static SRAM. */
+#define UZESID_CAPTURE_SCRATCH_EVENTS \
+	((UZESID_RUNTIME_SCRATCH_SIZE - UZESID_UZSD_INIT_REG_COUNT) / 2u)
 #ifndef UZESID_CAPTURE_MAX_EVENTS
-#define UZESID_CAPTURE_MAX_EVENTS ((UZESID_UZSD_HEADER_SIZE - 1u) / 2u)
+#define UZESID_CAPTURE_MAX_EVENTS UZESID_CAPTURE_SCRATCH_EVENTS
 #endif
 typedef char UzesidRuntimeScratchFitsCapture[
 	(UZESID_RUNTIME_SCRATCH_SIZE >=
 	 (UZESID_UZSD_HEADER_SIZE + UZESID_UZSD_INIT_REG_COUNT)) ? 1 : -1];
 #define g_uzesid_capture_header (g_uzesid_runtime_scratch)
 #define g_uzesid_capture_prev \
-	(g_uzesid_runtime_scratch + UZESID_UZSD_HEADER_SIZE)
-#if UZESID_CAPTURE_MAX_EVENTS > ((UZESID_UZSD_HEADER_SIZE - 1u) / 2u)
-/* Host conversion can afford a much larger ordered-write queue.  The AVR
- * keeps reusing the 49-byte header buffer and therefore pays no extra SRAM. */
+	(g_uzesid_runtime_scratch + UZESID_RUNTIME_SCRATCH_SIZE - UZESID_UZSD_INIT_REG_COUNT)
+#if UZESID_CAPTURE_MAX_EVENTS > UZESID_CAPTURE_SCRATCH_EVENTS
+/* The desktop converter can afford a larger queue.  AVR builds at or below
+ * the scratch capacity continue to allocate no separate event buffer. */
 static u8 g_uzesid_capture_events[UZESID_CAPTURE_MAX_EVENTS * 2u];
 #define UZESID_CAPTURE_EVENTS g_uzesid_capture_events
 #else
@@ -257,7 +264,6 @@ static void emu_mem_zero(u8 *dst, u16 len){
 }
 
 void MemoryInit() { cpu_cache_reset(); MemoryClear(); }
-void MemoryExit() { u8 i; for(i = 0; i < CPU_CACHE_BLOCKS; i++) cpu_cache_flush_slot(i); }
 void MemoryClear(){
 	emu_mem_zero(zp_ram, sizeof(zp_ram));
 	emu_mem_zero(st_ram, sizeof(st_ram));
@@ -325,31 +331,11 @@ static __attribute__((noinline)) void cpu_do_sbc_op(u8 *ra, u8 byte, u8 *n_flag,
 	*pflags = p;
 }
 
-// Microsecond-resolution timing functions
-extern u64 GetTicks_usec();
-extern void Delay_usec(u32 usec);
-
-
 // Memory access function prototypes
 static u8 ram_read(u16 adr);
 static void ram_write(u16 adr, u8 byte);
 static void cia_write(u16 adr, u8 byte);
 
-
-/*
- *  Init CPU emulation
- */
-void CPUInit(){
-}
-
-
-
-/*
- *  Exit CPU emulation
- */
-
-void CPUExit(){
-}
 
 
 /*
@@ -2116,26 +2102,6 @@ illegal_op:        quit = 1;
     }
 }
 
-static int hex_nibble(char c){
-	if(c >= '0' && c <= '9') return (int)(c - '0');
-	if(c >= 'a' && c <= 'f') return (int)(c - 'a') + 10;
-	if(c >= 'A' && c <= 'F') return (int)(c - 'A') + 10;
-	return -1;
-}
-
-int UzesidParseMd5Hex(const char *hex, u8 md5[16]){
-	int i;
-	if(hex == 0 || md5 == 0) return -1;
-	for(i = 0; i < 16; i++)
-	{
-		int hi = hex_nibble(hex[i * 2]);
-		int lo = hex_nibble(hex[i * 2 + 1]);
-		if(hi < 0 || lo < 0) return -1;
-		md5[i] = (u8)((hi << 4) | lo);
-	}
-	return (hex[32] == 0) ? 0 : -1;
-}
-
 void EmulationUpdatePlayAdr(void){
 	if(g_uzesid_play_adr_from_irq_vec){
 		if(CPUPeekByte(0x0001) & 2)
@@ -2144,11 +2110,6 @@ void EmulationUpdatePlayAdr(void){
 			play_adr = (u16)(((u16)CPUPeekByte(0xffff) << 8) | CPUPeekByte(0xfffe));
 	}
 }
-
-u8 IsPSIDLoaded(void){
-	return g_uzesid_psid_loaded;
-}
-
 
 void SelectSong(u8 num){
 	u8 vbi_hz;
@@ -2309,7 +2270,14 @@ UZESID_NOINLINE u8 LoadPSIDFilePff(const char *file, u8 md5_out[16], UzesidUsdcE
 		g_uzesid_psid_error = UZESID_PSID_ERROR_TRUNCATED;
 		return 0;
 	}
-	if(read_psid_32(header, PSID_ID) != 0x50534944u) return 0;
+	{
+		u32 sid_id = read_psid_32(header, PSID_ID);
+		if(sid_id == 0x52534944u){ /* RSID: requires a fuller C64 environment. */
+			g_uzesid_psid_error = UZESID_PSID_ERROR_RSID;
+			return 0;
+		}
+		if(sid_id != 0x50534944u) return 0;
+	}
 	if(read_psid_16(header, PSID_VERSION) < 1 || read_psid_16(header, PSID_VERSION) > 2) return 0;
 
 	data_offset = read_psid_16(header, PSID_LENGTH);

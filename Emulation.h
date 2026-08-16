@@ -20,10 +20,6 @@ typedef int8_t   s8;
 typedef int16_t  s16;
 typedef int32_t  s32;
 #endif
-#ifndef UZESID_64_TYPES_DEFINED
-#define UZESID_64_TYPES_DEFINED 1
-typedef uint64_t u64;
-#endif
 #ifndef CYCLE_T_DEFINED
 #define CYCLE_T_DEFINED 1
 typedef u32 cycle_t;
@@ -40,15 +36,13 @@ enum
 	UZESID_PSID_ERROR_NONE = 0,
 	UZESID_PSID_ERROR_INVALID = 1,
 	UZESID_PSID_ERROR_TRUNCATED = 2,
-	UZESID_PSID_ERROR_TOO_LARGE = 3
+	UZESID_PSID_ERROR_TOO_LARGE = 3,
+	UZESID_PSID_ERROR_RSID = 4
 };
 
-void CPUInit(void);
-void CPUExit(void);
 void CPUExecute(u16 startadr, u8 init_ra, u8 init_rx, u8 init_ry, cycle_t max_cycles);
 
 void MemoryInit(void);
-void MemoryExit(void);
 void MemoryClear(void);
 
 u8 CPUPeekByte(u16 adr);
@@ -69,7 +63,6 @@ extern u16 play_adr;
 extern cycle_t cycles_per_second;
 extern u16 cia_timer;
 
-int UzesidParseMd5Hex(const char *hex, u8 md5[16]);
 
 extern u8 g_uzesid_capture_enabled;
 /* Capture preserves ordered SID register transitions within each player tick.
@@ -84,7 +77,6 @@ extern u8 g_uzesid_play_adr_from_irq_vec;
 extern u32 g_uzesid_speed_flags;
 
 void EmulationUpdatePlayAdr(void);
-u8 IsPSIDLoaded(void);
 void SelectSong(u8 num);
 #define UZESID_PSID_SCRATCH_SIZE 0x7c
 u8 LoadPSIDFilePff(const char *file, u8 md5_out[16], UzesidUsdcEntry *scratch_entry, s16 requested_song);
