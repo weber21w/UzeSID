@@ -53,7 +53,6 @@ UzeSID supports loose SID files stored on an SD card as well as pre-converted so
 * Super Mouse cursor support
 * Automatic SPI RAM capacity detection
 * Support for 128 KiB and larger SPI RAM configurations
-* Desktop SID converter for preparing embedded songs
 * Runtime caching of newly converted SID files
 * Persistent database updates without resizing the ROM file
 
@@ -222,37 +221,13 @@ make clean
 make
 </pre>
 
-===Rebuild the embedded database===
-
-<pre>
-make clean-db
-make
-</pre>
-
 The generated UzeSID.uze contains both the program and the appended writable database. The complete file must be copied to the SD card as UZESID.UZE.
 
-==Adding Embedded Songs==
+==Bundled Database==
 
-Place SID files intended for inclusion in the built-in database under:
+The writable database appended to UZESID.UZE is a frozen build input. The normal build does not compile or execute the UzeSID runtime on the development computer.
 
-<pre>
-UzeSID/db-tool/sids/
-</pre>
-
-The database builder:
-
-# Parses each PSID file.
-# Determines its subtune count.
-# Detects playback timing.
-# Looks up or assigns a duration for each subtune.
-# Runs the desktop host converter.
-# Captures ordered SID-register writes.
-# Compresses each generated stream.
-# Builds the writable database.
-# Appends the database to UzeSID.uze.
-# Verifies the database header and ROM offset.
-
-Embedded songs appear in the same browser as loose SID files stored on the SD card.
+Loose SID files can be placed on the SD card and imported on the Uzebox. Capture and persistent database updates therefore use the real Uzebox emulation and SID paths.
 
 ==Emulation==
 

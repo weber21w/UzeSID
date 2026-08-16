@@ -157,7 +157,6 @@ static inline void update_voice_amp(voice_t *v, u8 gain){
 	 * oscillator phase. Cache their product so the audio-rate loop needs only
 	 * the waveform x amplitude multiply. */
 #if UZESID_VOLUME_CONTROL
-#ifdef __AVR__
 	u8 amp;
 	/* Exact equivalent of floor(floor(env*gain/256)*master/64), using the
 	 * hardware multiply result bytes directly. */
@@ -178,11 +177,6 @@ static inline void update_voice_amp(voice_t *v, u8 gain){
 	);
 	v->amp = amp;
 #else
-	u16 amp = (u16)(((u16)env * gain) >> 8);
-	v->amp = (u8)((amp * masterVolume) >> 6);
-#endif
-#else
-#ifdef __AVR__
 	u8 amp;
 	asm volatile(
 		"mul %1,%2\n\t"
@@ -193,9 +187,6 @@ static inline void update_voice_amp(voice_t *v, u8 gain){
 		: "r0", "r1"
 	);
 	v->amp = amp;
-#else
-	v->amp = (u8)(((u16)env * gain) >> 8);
-#endif
 #endif
 }
 
@@ -243,20 +234,13 @@ void osid_reset(osid_t *S){
 	update_sid_gains(S);
 }
 
-#ifdef __AVR__
 extern u32 Mul16Q8(u16 value, u16 scale);
-#endif
 
 static inline u32 freq_to_add(u16 freq){
-	/* Keep the 24-bit SID phase in bits 31..8 of a natural-overflowing u32.
-	 * Both operands are 16-bit.  The AVR helper returns their exact product
-	 * with byte zero cleared, avoiding the generic 32-bit multiply routine on
-	 * pitch-heavy register frames. */
-#ifdef __AVR__
+	/* Keep the original AVR fast path unconditionally: UzeSID is AVR-only.
+	 * Mul16Q8 computes the exact 16x16 product while deliberately clearing
+	 * byte zero, avoiding the generic 32-bit multiply helper on pitch updates. */
 	return Mul16Q8(freq, k_q8_8);
-#else
-	return ((u32)freq * k_q8_8) & 0xffffff00UL;
-#endif
 }
 
 void SIDBeginRegisterBatch(void){
@@ -534,7 +518,6 @@ static inline void sid_noise_step(u8 *lo_out, u8 *mid_out, u8 *hi_out){
 	u8 lo = *lo_out;
 	u8 mid = *mid_out;
 	u8 hi = *hi_out;
-#ifdef __AVR__
 	u8 feedback;
 	u8 tap;
 	asm volatile(
@@ -554,21 +537,13 @@ static inline void sid_noise_step(u8 *lo_out, u8 *mid_out, u8 *hi_out){
 		:
 		: "cc"
 	);
-#else
-	{
-		u8 feedback = (u8)(((hi >> 6) ^ (hi >> 1)) & 1u);
-		hi = (u8)((hi << 1) | (mid >> 7));
-		mid = (u8)((mid << 1) | (lo >> 7));
-		lo = (u8)((lo << 1) | feedback);
-	}
-#endif
+
 	*lo_out = lo;
 	*mid_out = mid;
 	*hi_out = hi;
 }
 
 static inline u8 sid_noise_byte(u8 lo, u8 mid, u8 hi){
-#ifdef __AVR__
 	u8 out;
 	asm volatile(
 		"clr %0\n\t"
@@ -585,16 +560,7 @@ static inline u8 sid_noise_byte(u8 lo, u8 mid, u8 hi){
 		: "cc"
 	);
 	return out;
-#else
-	return (u8)(((lo >> 2) & 0x01u) |
-	            ((lo >> 3) & 0x02u) |
-	            ((lo >> 5) & 0x04u) |
-	            ((mid     ) & 0x08u) |
-	            ((mid >> 1) & 0x10u) |
-	            ((hi << 5) & 0x20u) |
-	            ((hi << 2) & 0x40u) |
-	            ((hi << 1) & 0x80u));
-#endif
+
 }
 
 static inline s8 voice_wave8(voice_t *v, u8 wave){
@@ -775,7 +741,6 @@ static inline void update_all_envelopes(osid_t *S){
 }
 
 static inline s8 sid_scale_wave_amp(s8 wave, u8 amp){
-#ifdef __AVR__
 	s8 scaled;
 	/* AVR has a native signed-by-unsigned 8x8 multiply.  Only product bits
 	 * 10..15 survive the mix scaling, so use the high product byte directly
@@ -792,9 +757,7 @@ static inline s8 sid_scale_wave_amp(s8 wave, u8 amp){
 		: "r0", "r1"
 	);
 	return scaled;
-#else
-	return (s8)(((s16)wave * (u16)amp) >> 10u);
-#endif
+
 }
 
 static inline s8 calc_voice_sample(voice_t *v){
@@ -1016,7 +979,6 @@ static void player_apply_init(const UzesidPlayer *pl){
 
 	if(pl == 0)
 		return;
-#if defined(UZESID_DIRECT_SID_ONLY) && (UZESID_DIRECT_SID_ONLY)
 	SIDReset(0);
 	SIDBeginRegisterBatch();
 	for(i = 0; i < UZESID_UZSD_INIT_REG_COUNT; i++){
@@ -1025,21 +987,7 @@ static void player_apply_init(const UzesidPlayer *pl){
 	}
 	SIDWriteRegister(24u, pl->stream.header.init_regs[24]);
 	SIDEndRegisterBatch();
-#else
-	if(pl->sink.write_reg == 0)
-		return;
-	if(pl->sink.reset != 0)
-		pl->sink.reset(pl->sink.user);
-	if(pl->sink.begin_batch != 0)
-		pl->sink.begin_batch(pl->sink.user);
-	for(i = 0; i < UZESID_UZSD_INIT_REG_COUNT; i++){
-		if(i != 24u)
-			pl->sink.write_reg(pl->sink.user, i, pl->stream.header.init_regs[i]);
-	}
-	pl->sink.write_reg(pl->sink.user, 24u, pl->stream.header.init_regs[24]);
-	if(pl->sink.end_batch != 0)
-		pl->sink.end_batch(pl->sink.user);
-#endif
+
 }
 
 /* Schedule SID register ticks on 131 evenly spaced boundaries per frame.
@@ -1066,25 +1014,11 @@ int UzesidPlayerRestart(UzesidPlayer *pl){
 }
 
 
-int UzesidPlayerOpenStream(UzesidPlayer *pl, const UzesidUzsdStream *stream, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop){
+int UzesidPlayerOpenStream(UzesidPlayer *pl, const UzesidUzsdStream *stream, u8 auto_loop){
 	if(pl == 0 || stream == 0)
 		return -1;
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-	if(sink == 0 || sink->write_reg == 0)
-		return -1;
-#else
-	(void)sink;
-#endif
 	memset(pl, 0, sizeof(*pl));
 	pl->stream = *stream;
-	(void)entry;
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-	pl->sink = *sink;
-	pl->direct_sid_sink =
-		(sink->begin_batch == UzesidUzeSidSinkBeginBatch &&
-		 sink->write_reg == UzesidUzeSidSinkWriteReg &&
-		 sink->end_batch == UzesidUzeSidSinkEndBatch) ? 1u : 0u;
-#endif
 	pl->auto_loop = auto_loop ? 1u : 0u;
 	pl->enabled = 1;
 	if(UzesidPlayerRestart(pl) != 0)
@@ -1095,48 +1029,18 @@ int UzesidPlayerOpenStream(UzesidPlayer *pl, const UzesidUzsdStream *stream, con
 	return 0;
 }
 
-int UzesidPlayerOpenSpiTemp(UzesidPlayer *pl, u32 base_offset, u32 total_size, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop){
+int UzesidPlayerOpenSpiTemp(UzesidPlayer *pl, u32 base_offset, u32 total_size, u8 auto_loop){
 	UzesidUzsdStream stream;
 	if(UzesidUzsdOpenFromSpi(&stream, base_offset, total_size) != 0)
 		return -1;
-	return UzesidPlayerOpenStream(pl, &stream, entry, sink, auto_loop);
+	return UzesidPlayerOpenStream(pl, &stream, auto_loop);
 }
-
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-static __attribute__((noinline)) int player_apply_generic_tick(UzesidPlayer *pl, u8 *ended_out){
-	UzesidUzsdTick tick;
-	u8 i;
-	int rc = UzesidUzsdNextTick(&pl->stream, &tick);
-
-	if(ended_out != 0)
-		*ended_out = tick.ended;
-	if(rc != 0 || tick.ended)
-		return rc;
-	if(tick.count != 0u)
-	{
-		if(pl->sink.begin_batch != 0)
-			pl->sink.begin_batch(pl->sink.user);
-		for(i = 0; i < tick.count; i++)
-			pl->sink.write_reg(pl->sink.user, tick.reg[i], tick.val[i]);
-		if(pl->sink.end_batch != 0)
-			pl->sink.end_batch(pl->sink.user);
-	}
-	return 0;
-}
-#endif
 
 static int player_apply_one_tick(UzesidPlayer *pl){
 	u8 ended = 0;
 	int rc;
 
-#if defined(UZESID_DIRECT_SID_ONLY) && (UZESID_DIRECT_SID_ONLY)
 	rc = UzesidUzsdApplyNextTickToSid(&pl->stream, &ended);
-#else
-	if(pl->direct_sid_sink)
-		rc = UzesidUzsdApplyNextTickToSid(&pl->stream, &ended);
-	else
-		rc = player_apply_generic_tick(pl, &ended);
-#endif
 	if(rc < 0)
 	{
 		pl->last_error = 1;
@@ -1211,38 +1115,6 @@ int UzesidPlayerStepVideoFrame(UzesidPlayer *pl){
 }
 
 
-/* ---- sid sink ---- */
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-void UzesidUzeSidSinkReset(void *user){
-	(void)user;
-	SIDReset(0);
-}
-
-void UzesidUzeSidSinkBeginBatch(void *user){
-	(void)user;
-	SIDBeginRegisterBatch();
-}
-
-void UzesidUzeSidSinkWriteReg(void *user, u8 reg, u8 val){
-	(void)user;
-	SIDWriteRegister(reg, val);
-}
-
-void UzesidUzeSidSinkEndBatch(void *user){
-	(void)user;
-	SIDEndRegisterBatch();
-}
-
-void UzesidUzeSidMakeSink(UzesidSidSink *sink, UzesidUzeSidSinkState *state){
-	if(sink == 0) return;
-	sink->user = state;
-	sink->reset = UzesidUzeSidSinkReset;
-	sink->begin_batch = UzesidUzeSidSinkBeginBatch;
-	sink->write_reg = UzesidUzeSidSinkWriteReg;
-	sink->end_batch = UzesidUzeSidSinkEndBatch;
-}
-#endif
-
 /* ---- player shell ---- */
 #ifndef BAD_MASK_COUNT
 #define BAD_MASK_COUNT 0
@@ -1298,10 +1170,6 @@ typedef struct PlayerState_s {
 	UzesidLidx lidx;
 	UzesidUsdc usdc;
 	UzesidPlayer player;
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-	UzesidSidSink sink;
-	UzesidUzeSidSinkState sink_state;
-#endif
 	UzesidUsdcEntry entry;
 	u32 current_index;
 	u8 db_open;
@@ -1413,11 +1281,9 @@ typedef struct
 	char name[32];
 	u8 md5[16];
 	u8 subtunes;
-} PrebuiltInfo;
+} UzeSidPrebuiltInfo;
 
-#if !defined(UZESID_HOST_CONVERTER)
 #include "db-tool/prebuilt_sids.inc"
-#endif
 #ifndef UZESID_PREBUILT_COUNT
 #define UZESID_PREBUILT_COUNT 0u
 #endif
@@ -1782,9 +1648,6 @@ static u8 OpenDb(void){
 	sp.lidx_ok = 0;
 	sp.usdc_ok = 0;
 	sp.open_error = 0;
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-	UzesidUzeSidMakeSink(&sp.sink, &sp.sink_state);
-#endif
 	res = pf_open(UZESID_ROM_FILENAME);
 	if(res != FR_OK)
 		return 1;
@@ -1883,14 +1746,7 @@ UZESID_NOINLINE static u8 LoadEntryDirect(u32 entry_index, const UzesidUsdcEntry
 	rc = CopyDbEntryToTemp(entry);
 	if(rc != 0)
 		return (rc == 3u) ? 3u : 2u;
-	if(UzesidPlayerOpenSpiTemp(&sp.player, 0, entry->usd_size,
-			entry,
-#if defined(UZESID_DIRECT_SID_ONLY) && (UZESID_DIRECT_SID_ONLY)
-			0,
-#else
-			&sp.sink,
-#endif
-			1) != 0)
+	if(UzesidPlayerOpenSpiTemp(&sp.player, 0, entry->usd_size, 1) != 0)
 		return 3;
 	sp.current_index = entry_index;
 	sp.loaded = 1;
@@ -2037,14 +1893,7 @@ static u8 LoadTempCurrent(void){
 	sp.entry.tick_hz = tick_hz;
 	/* Read the serialized flags before database writeback so the persistent
 	 * directory records truncation correctly. */
-	if(UzesidPlayerOpenSpiTemp(&sp.player, UZESID_TEMP_SPI_OFS, total_size,
-			&sp.entry,
-#if defined(UZESID_DIRECT_SID_ONLY) && (UZESID_DIRECT_SID_ONLY)
-			0,
-#else
-			&sp.sink,
-#endif
-			1) != 0)
+	if(UzesidPlayerOpenSpiTemp(&sp.player, UZESID_TEMP_SPI_OFS, total_size, 1) != 0)
 		return 2;
 	sp.entry.flags = sp.player.stream.header.flags;
 	sp.current_index = UZESID_INVALID_INDEX;
@@ -2518,9 +2367,6 @@ int main(void){
 	SIDReset(0);
 	memset(&sp, 0, sizeof(sp));
 	sp.current_index = UZESID_INVALID_INDEX;
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-	UzesidUzeSidMakeSink(&sp.sink, &sp.sink_state);
-#endif
 	ClearLoadedState();
 	WaitVsync(20);
 

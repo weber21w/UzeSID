@@ -199,3 +199,57 @@ update_sound:
 
 	ret 
 
+
+;**********************************
+; UzeSID 16x16 -> 32 multiply with result byte 0 discarded.
+;
+; C prototype:
+;   u32 Mul16Q8(u16 value, u16 scale);
+;
+; AVR-GCC ABI:
+;   value = r25:r24, scale = r23:r22
+;   return = r25:r24:r23:r22
+;
+; The SID phase accumulator uses product bits 31..8 only. Computing those
+; bytes directly avoids the generic 32-bit C multiply path while preserving
+; the exact carry from the discarded low product byte.
+;
+; Clobbers only call-used registers plus r0/r1. Restores r1 to zero per ABI.
+;**********************************
+.global Mul16Q8
+.type Mul16Q8, @function
+Mul16Q8:
+	mov r18,r24		; value low
+	mov r19,r25		; value high
+	mov r20,r22		; scale low
+	mov r21,r23		; scale high
+
+	clr r22			; returned low byte is intentionally zero
+	clr r24
+	clr r25
+	clr r26			; permanent zero for carry propagation
+
+	; value.low * scale.low: only its high byte survives.
+	mul r18,r20
+	mov r23,r1
+
+	; value.low * scale.high, shifted left 8.
+	mul r18,r21
+	add r23,r0
+	adc r24,r1
+	adc r25,r26
+
+	; value.high * scale.low, shifted left 8.
+	mul r19,r20
+	add r23,r0
+	adc r24,r1
+	adc r25,r26
+
+	; value.high * scale.high, shifted left 16.
+	mul r19,r21
+	add r24,r0
+	adc r25,r1
+
+	clr r1			; AVR-GCC requires __zero_reg__ == 0
+	ret
+.size Mul16Q8, .-Mul16Q8

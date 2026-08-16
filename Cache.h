@@ -76,7 +76,6 @@ u32 UzesidRd24(const u8 *p);
 u32 UzesidRd32(const u8 *p);
 int UzesidReadExact(const UzesidReader *io, u32 abs_offset, void *dst, u16 len);
 
-#ifdef UZESID_HAVE_PFF
 typedef struct
 {
 	u8 reserved;
@@ -84,7 +83,6 @@ typedef struct
 
 u8 UzesidPffReadAt(void *user, u32 abs_offset, void *dst, u16 len);
 void UzesidPffInitReader(UzesidReader *io, UzesidPffContext *ctx);
-#endif
 
 typedef struct
 {
@@ -212,16 +210,6 @@ typedef struct
 	u8 init_regs[UZESID_UZSD_INIT_REG_COUNT];
 } UzesidUzsdHeader;
 
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-typedef struct
-{
-	u8 reg[UZESID_UZSD_INIT_REG_COUNT];
-	u8 val[UZESID_UZSD_INIT_REG_COUNT];
-	u8 count;
-	u8 ended;
-} UzesidUzsdTick;
-#endif
-
 typedef struct
 {
 	UzesidReader io;
@@ -240,9 +228,6 @@ int UzesidUzsdOpenFromReader(UzesidUzsdStream *st, const UzesidReader *io, u32 b
 int UzesidUzsdOpenFromSpi(UzesidUzsdStream *st, u32 base_offset, u32 total_size);
 int UzesidUzsdRestart(UzesidUzsdStream *st);
 void UzesidUzsdIdlePrefetch(UzesidUzsdStream *st);
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-int UzesidUzsdNextTick(UzesidUzsdStream *st, UzesidUzsdTick *tick);
-#endif
 int UzesidUzsdApplyNextTickToSid(UzesidUzsdStream *st, u8 *ended_out);
 
 #ifdef __cplusplus

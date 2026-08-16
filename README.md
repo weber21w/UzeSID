@@ -47,7 +47,6 @@ An SD card and Uzenet-compatible SPI expansion RAM are required.
 * Supports 128 KiB and larger SPI RAM configurations
 * Uses native 15.72 kHz SID synthesis by default
 * Provides an optional 7.86 kHz interpolated build
-* Includes a desktop host converter for preparing embedded songs
 * Supports persistent runtime database updates without resizing the ROM file
 
 RSID operating-system behavior is not implemented. RSID files generally expect a more complete Commodore 64 environment than UzeSID provides.
@@ -69,7 +68,6 @@ The amount of emulated SPI RAM affects the largest SID-register stream that can 
 * Uzebox bootloader or ISP programmer
 * AVR-GCC toolchain
 * Python 3
-* Host C compiler for the desktop SID converter
 * Sufficient SD-card space for the appended writable database
 
 ### SPI RAM capacity
@@ -78,14 +76,8 @@ The first 64 KiB SPI RAM bank is reserved for the emulated C64 memory space. An 
 
 On 128 KiB hardware, approximately 63,488 bytes remain for one generated or cached register stream. This is sufficient to run UzeSID and play smaller streams, but some long or high-rate songs require more RAM.
 
-The default database build targets 64 SPI RAM banks, or 4 MiB. To build an embedded database limited to 128 KiB hardware, use:
+The bundled database was prepared for playback on SPI RAM configurations up to 64 banks. Runtime-imported loose `.SID` files are captured directly on the Uzebox and must fit the SPI RAM installed in that unit.
 
-```bash
-make clean-db
-make DB_SPI_BANKS=2
-```
-
-The database builder will reject embedded streams that do not fit the selected target capacity.
 
 ## Project Layout
 
@@ -108,15 +100,9 @@ uzebox-master/
         │   ├── tiles.png
         │   └── tiles.xml
         ├── db-tool/
-        │   ├── sids/
-        │   ├── host-converter/
-        │   │   ├── Makefile
-        │   │   ├── uzesid_capture.c
-        │   │   └── stubs/
-        │   ├── build_custom_database.py
-        │   ├── pack_uze_dependency.py
-        │   ├── validate_database.py
-        │   └── Songlengths.md5
+        │   ├── Songlengths_writable.bin
+        │   ├── prebuilt_sids.inc
+        │   └── pack_uze_dependency.py
         └── default/
             └── Makefile
 ```
@@ -219,22 +205,7 @@ Then rebuild the default native version:
 make
 ```
 
-`make clean` does not delete the generated writable database.
-
-To force the embedded database to be regenerated:
-
-```bash
-make clean-db
-make
-```
-
-Useful maintenance targets include:
-
-```bash
-make host-converter
-make validate-db
-make custom-db-help
-```
+`make clean` does not delete the frozen writable database asset. The normal build verifies that both `Songlengths_writable.bin` and `prebuilt_sids.inc` exist before compiling.
 
 ## Build Output
 
@@ -288,86 +259,13 @@ Packaging errors stop the build instead of silently producing a ROM without its 
 
 Replacing `UZESID.UZE` also replaces any streams that the hardware previously learned and saved.
 
-## Adding Embedded SID Files
+## Bundled Database
 
-Place SID files intended for distribution in:
+`db-tool/Songlengths_writable.bin` is a frozen build input. The normal build does not compile or execute UzeSID on the development computer; it only compiles the AVR program and appends the existing database asset to `UzeSID.uze`.
 
-```text
-UzeSID/db-tool/sids/
-```
+New loose `.SID` files can be placed on the SD card and imported by UzeSID itself. Runtime capture, compact-stream generation, and persistent cache writeback therefore use the actual Uzebox emulation and SID code paths.
 
-The normal build automatically:
-
-1. Scans `db-tool/sids/`.
-2. Parses each PSID file.
-3. Determines its subtune count and playback timing.
-4. Looks up or assigns each subtune’s duration.
-5. Runs the desktop host converter.
-6. Captures ordered SID-register writes.
-7. Compacts the captured stream.
-8. Builds the LIDX/USDC database.
-9. Regenerates `prebuilt_sids.inc`.
-10. Appends and verifies the database in `UzeSID.uze`.
-
-Embedded songs appear in the merged browser even when their original `.SID` files are absent from the SD-card root.
-
-The generated database defaults to:
-
-* 128 MiB writable tail
-* 512 directory entries
-* 64 SPI RAM banks as the playback target
-* Up to eight parallel converter jobs, depending on the host CPU
-
-Examples:
-
-```bash
-make clean-db
-make DB_TAIL_SIZE=64M
-```
-
-```bash
-make clean-db
-make DB_TAIL_SIZE=256M DB_DIR_ENTRIES=1024 DB_JOBS=8
-```
-
-For details about song-length overrides, automatic sizing, manifests, target SPI capacity, and standalone database generation, see:
-
-```text
-db-tool/CUSTOM_DATABASES.md
-```
-
-## Song Lengths
-
-The database builder uses MD5-based song-length data in this order:
-
-1. `Songlengths.override.md5`
-2. `Songlengths.md5`
-3. `Songlengths.local.md5`
-4. Configured default duration
-
-The normal default duration is three minutes when no matching length is available.
-
-`Songlengths.local.md5` is intended for songs absent from the main database. `Songlengths.override.md5` is intended for deliberate corrections to existing entries.
-
-## Host Converter
-
-The desktop converter is located at:
-
-```text
-UzeSID/db-tool/host-converter/
-```
-
-It compiles the same capture and emulation core used by the Uzebox build and converts PSID subtunes into ordered register streams on the development computer.
-
-The following directory is required and must remain in the repository:
-
-```text
-UzeSID/db-tool/host-converter/stubs/
-```
-
-The stubs provide host-compatible replacements for AVR, Uzebox, Petit FatFs, and SPI RAM declarations.
-
-Generated host executables and object files should not be committed, but the source files and `stubs/` directory are required for reproducible database builds.
+`db-tool/prebuilt_sids.inc` is the fixed filename/MD5 lookup corresponding to the bundled songs already present in the frozen database.
 
 ## SD-Card Layout
 

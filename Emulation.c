@@ -10,10 +10,8 @@ extern void SIDSetClockHz(u32 clock_hz);
 #include <string.h>
 #include <avr/pgmspace.h>
 #include <spiram.h>
-#ifdef UZESID_HAVE_PFF
 #include <petitfatfs/pff.h>
 extern FATFS fs;
-#endif
 
 #define PSID_MIN_HEADER_LENGTH 0x76
 #define PSID_MAX_HEADER_LENGTH 0x7c
@@ -46,23 +44,14 @@ u8 g_uzesid_runtime_scratch[UZESID_RUNTIME_SCRATCH_SIZE];
  * without adding a byte of static SRAM. */
 #define UZESID_CAPTURE_SCRATCH_EVENTS \
 	((UZESID_RUNTIME_SCRATCH_SIZE - UZESID_UZSD_INIT_REG_COUNT) / 2u)
-#ifndef UZESID_CAPTURE_MAX_EVENTS
 #define UZESID_CAPTURE_MAX_EVENTS UZESID_CAPTURE_SCRATCH_EVENTS
-#endif
 typedef char UzesidRuntimeScratchFitsCapture[
 	(UZESID_RUNTIME_SCRATCH_SIZE >=
 	 (UZESID_UZSD_HEADER_SIZE + UZESID_UZSD_INIT_REG_COUNT)) ? 1 : -1];
 #define g_uzesid_capture_header (g_uzesid_runtime_scratch)
 #define g_uzesid_capture_prev \
 	(g_uzesid_runtime_scratch + UZESID_RUNTIME_SCRATCH_SIZE - UZESID_UZSD_INIT_REG_COUNT)
-#if UZESID_CAPTURE_MAX_EVENTS > UZESID_CAPTURE_SCRATCH_EVENTS
-/* The desktop converter can afford a larger queue.  AVR builds at or below
- * the scratch capacity continue to allocate no separate event buffer. */
-static u8 g_uzesid_capture_events[UZESID_CAPTURE_MAX_EVENTS * 2u];
-#define UZESID_CAPTURE_EVENTS g_uzesid_capture_events
-#else
 #define UZESID_CAPTURE_EVENTS g_uzesid_capture_header
-#endif
 static u16 g_uzesid_capture_count;
 static u8 g_uzesid_capture_overflow;
 #endif
@@ -634,22 +623,10 @@ void CPUExecute(u16 startadr, u8 init_ra, u8 init_rx, u8 init_ry, cycle_t max_cy
     Z_FLAG = !(PFLAGS & PFLAG_Z)
 
 // Push status flags
-#ifdef DRIVE_CPU
-#define push_flags(b_flag) \
-{ \
-    gcr_drive->Update(current_cycle); \
-    if (gcr_drive->ByteReady()) \
-        PFLAGS |= PFLAG_V; \
-    (N_FLAG & 0x80) ? (PFLAGS |= PFLAG_N) : (PFLAGS &= ~PFLAG_N); \
-    Z_FLAG ? (PFLAGS &= ~PFLAG_Z) : (PFLAGS |= PFLAG_Z); \
-    push_byte(PFLAGS | 0x20 | b_flag); next_cycle; \
-}
-#else
 #define push_flags(b_flag) \
     (N_FLAG & 0x80) ? (PFLAGS |= PFLAG_N) : (PFLAGS &= ~PFLAG_N); \
     Z_FLAG ? (PFLAGS &= ~PFLAG_Z) : (PFLAGS |= PFLAG_Z); \
     push_byte(PFLAGS | 0x20 | b_flag); next_cycle
-#endif
 
 // ADC operation
 #define do_adc(byte) \
@@ -1581,21 +1558,9 @@ case 0xd0:    // BNE rel
     branch(Z_FLAG);
 
 case 0x70:    // BVS rel
-#ifdef DRIVE_CPU
-    gcr_drive->Update(current_cycle);
-    if (gcr_drive->ByteReady())
-        branch(1)
-    else
-#endif
     branch(PFLAGS & PFLAG_V);
 
 case 0x50:    // BVC rel
-#ifdef DRIVE_CPU
-    gcr_drive->Update(current_cycle);
-    if (gcr_drive->ByteReady())
-        branch(0)
-    else
-#endif
     branch(!(PFLAGS & PFLAG_V));
 
 case 0x30:    // BMI rel
@@ -2155,13 +2120,8 @@ static const u8 md5_s[16] PROGMEM = {
 	7,12,17,22, 5,9,14,20, 4,11,16,23, 6,10,15,21
 };
 #define MD5_S_INDEX(i) ((u8)(((i) >> 2) & 0x0cu) | ((i) & 0x03u))
-#ifdef __AVR__
 #define MD5_K_AT(i) ((u32)pgm_read_dword(&md5_k[(i)]))
 #define MD5_S_AT(i) ((u8)pgm_read_byte(&md5_s[MD5_S_INDEX(i)]))
-#else
-#define MD5_K_AT(i) (md5_k[(i)])
-#define MD5_S_AT(i) (md5_s[MD5_S_INDEX(i)])
-#endif
 
 static void md5_transform(md5_ctx_t *ctx, const u8 block[64]){
 	u32 a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3], f, g, tmp, x[16];
@@ -2212,7 +2172,6 @@ static void md5_final(md5_ctx_t *ctx, u8 out[16]){
 	}
 }
 
-#ifdef UZESID_HAVE_PFF
 /* The bundled LIDX is keyed by a whole-file SID MD5, so keep this distinct
  * from the traditional HVSC tune fingerprint algorithm. */
 UZESID_NOINLINE static u8 compute_file_md5_pff(const char *path, u8 out[16]){
@@ -2373,9 +2332,6 @@ UZESID_NOINLINE u8 LoadPSIDFilePff(const char *file, u8 md5_out[16], UzesidUsdcE
 	g_uzesid_psid_error = UZESID_PSID_ERROR_NONE;
 	return 1;
 }
-#else
-UZESID_NOINLINE u8 LoadPSIDFilePff(const char *file, u8 md5_out[16], UzesidUsdcEntry *scratch_entry, s16 requested_song) { (void)file; (void)scratch_entry; (void)requested_song; if(md5_out) memset(md5_out,0,16); return 0; }
-#endif
 
 static u16 replay_freq_hz(void){
 	u8 speed_bit = (current_song < 32) ? (u8)current_song : 31u;

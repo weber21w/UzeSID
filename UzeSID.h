@@ -13,9 +13,7 @@
 #include <petitfatfs/pff.h>
 #include <stdint.h>
 
-#ifndef UZESID_NO_TILE_DATA
 #include "data/tiles.inc"
-#endif
 #include "Cache.h"
 
 #ifndef UZESID_BASE_TYPES_DEFINED
@@ -43,11 +41,7 @@ extern u16 joypad1_status_hi, joypad2_status_hi;
 extern BYTE rcv_spi(void);
 
 #define SD_DESELECT()    PORTD |=  (1 << 6)
-#ifdef __AVR__
 #define Wait200ns() do { asm volatile("lpm\n\tlpm\n\t"); } while(0)
-#else
-#define Wait200ns() do { } while(0)
-#endif
 
 #define UZENET_EEPROM_ID0 32
 #define UZENET_EEPROM_ID1 (UZENET_EEPROM_ID0 + 1)
@@ -250,40 +244,19 @@ extern u8 masterVolume;
 #define UZESID_PLAYER_FRAME_ERROR -1
 
 typedef struct {
-    void *user;
-    void (*reset)(void *user);
-    void (*begin_batch)(void *user);
-    void (*write_reg)(void *user, u8 reg, u8 val);
-    void (*end_batch)(void *user);
-} UzesidSidSink;
-
-typedef struct {
     UzesidUzsdStream stream;
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-    UzesidSidSink sink;
-#endif
     u8 enabled;
     u8 auto_loop;
     u8 last_error;
     u16 tick_hz;
     u16 tick_phase;
-#if !defined(UZESID_DIRECT_SID_ONLY) || !(UZESID_DIRECT_SID_ONLY)
-    u8 direct_sid_sink;
-#endif
     u32 loop_count;
 } UzesidPlayer;
 
-int UzesidPlayerOpenStream(UzesidPlayer *pl, const UzesidUzsdStream *stream, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop);
-int UzesidPlayerOpenSpiTemp(UzesidPlayer *pl, u32 base_offset, u32 total_size, const UzesidUsdcEntry *entry, const UzesidSidSink *sink, u8 auto_loop);
+int UzesidPlayerOpenStream(UzesidPlayer *pl, const UzesidUzsdStream *stream, u8 auto_loop);
+int UzesidPlayerOpenSpiTemp(UzesidPlayer *pl, u32 base_offset, u32 total_size, u8 auto_loop);
 int UzesidPlayerRestart(UzesidPlayer *pl);
 int UzesidPlayerStepVideoFrame(UzesidPlayer *pl);
-
-typedef struct { u8 reserved; } UzesidUzeSidSinkState;
-void UzesidUzeSidSinkReset(void *user);
-void UzesidUzeSidSinkBeginBatch(void *user);
-void UzesidUzeSidSinkWriteReg(void *user, u8 reg, u8 val);
-void UzesidUzeSidSinkEndBatch(void *user);
-void UzesidUzeSidMakeSink(UzesidSidSink *sink, UzesidUzeSidSinkState *state);
 
 #ifndef MONO_GAIN_V1_Q12_4
 #define MONO_GAIN_V1_Q12_4 16
