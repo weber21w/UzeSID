@@ -1,4 +1,5 @@
 #include "UzeSID.h"
+#include "player_common/player_input.h"
 #include "player_common/title_scroll.h"
 
 #ifndef UZESID_NOINLINE
@@ -1239,7 +1240,6 @@ static void UMPrintChar(u8 x, u8 y, char c);
 static void UMPrint(u8 x, u8 y, const char *s);
 static void UMPrintRamClip(u8 x, u8 y, const char *s, u8 width);
 static void DrawWindow(u8 x, u8 y, u8 w, u8 h, const char *title, const char *lb, const char *rb);
-static void InputDeviceHandler(void);
 static void UpdateCursor(u8 ylimit);
 UZESID_NOINLINE static void PlayerInterface(void);
 UZESID_NOINLINE static void CacheSelectWindow(void);
@@ -1260,7 +1260,6 @@ static void LoadPreferences(void);
 static void SavePreferences(void);
 #endif
 static u8 ButtonHit(u8 x, u8 y, u8 w, u8 h);
-static void PollPad(void);
 static void ClearLoadedState(void);
 static void SetNoSongLoaded(void);
 static u8 EnsureDbOpen(void);
@@ -1707,9 +1706,16 @@ static u8 CopyDbEntryToTemp(const UzesidUsdcEntry *entry){
 	while(offset < entry->usd_size){
 		u16 chunk = (u16)((entry->usd_size - offset) > 512UL ?
 			512u : (entry->usd_size - offset));
-		if(pf_read(g_uzesid_workbuf, chunk, &br) != FR_OK || br != chunk)
-			return 5;
-		while(rcv_spi() != 0xFF);
+        for(u8 attempt=0;;attempt++){
+            FRESULT result=pf_read(g_uzesid_workbuf,chunk,&br);
+            while(rcv_spi()!=0xff);
+            SD_DESELECT();
+            if(result==FR_OK && br==chunk)break;
+            /* Petit FatFs aborts a failed read. Reopen at the exact position
+             * before retrying, and commit only a complete chunk to SPI RAM. */
+            if(attempt==2 || pf_open(UZESID_ROM_FILENAME)!=FR_OK ||
+               pf_lseek(file_offset+offset)!=FR_OK)return 5;
+        }
 		SpiWriteAt(offset, g_uzesid_workbuf, chunk);
 		offset += chunk;
 		if((offset & 0x3fffUL) == 0u || offset == entry->usd_size)
@@ -2189,11 +2195,12 @@ UZESID_NOINLINE static void CacheSelectWindow(void){
 		u8 click = 0;
 		WaitVsync(1);
 		UpdateCursor(SCREEN_TILES_V * TILE_HEIGHT);
+        if(player_input_key==PLAYER_KEY_ESCAPE)break;
 		line = sprites[0].y / 8;
 		if(line >= 4u && line < (u8)(4u + rows))
 			row = (u8)(line - 4u);
-		if((pad & (BTN_Y | BTN_SL | BTN_SR | BTN_MOUSE_LEFT)) &&
-			!(oldpad & (BTN_Y | BTN_SL | BTN_SR | BTN_MOUSE_LEFT)))
+		if((pad & (BTN_Y | BTN_SL | BTN_SR | PLAYER_BTN_MOUSE_LEFT)) &&
+			!(oldpad & (BTN_Y | BTN_SL | BTN_SR | PLAYER_BTN_MOUSE_LEFT)))
 			click = 1;
 
 		if(row != last_row){
@@ -2286,6 +2293,7 @@ static u8 LoadAdjacent(s8 dir){
 }
 
 int main(void){
+    PlayerInputInit();
 	FRESULT res = FR_OK;
 	u8 i;
 	u8 bank_count;
@@ -2376,18 +2384,6 @@ MAIN_FAIL:
 	return 0;
 }
 
-static void PollPad(void){
-	u16 pad2;
-	InputDeviceHandler();
-	oldpad = pad;
-	pad = ReadJoypad(0);
-	pad2 = ReadJoypad(1);
-	/* A mouse may be connected to either controller port.  Keep port 1 as
-	 * the normal joypad source, but merge port 2 mouse buttons just as UzeMOD
-	 * does so either mouse can operate the interface. */
-	if(pad2 & MOUSE_SIGNATURE)
-		pad |= pad2 & (BTN_MOUSE_LEFT | BTN_MOUSE_RIGHT);
-}
 
 static void ClearLoadedState(void){
 	sp.loaded = 0;
@@ -2399,53 +2395,6 @@ static void ClearLoadedState(void){
 	sp.redraw = 1;
 }
 
-static void InputDeviceHandler(void){
-	u8 i;
-	joypad1_status_lo = joypad2_status_lo = joypad1_status_hi = joypad2_status_hi = 0;
-
-	JOYPAD_OUT_PORT |= _BV(JOYPAD_LATCH_PIN);
-	for(i = 0; i < 8 + 1; i++)
-		Wait200ns();
-	JOYPAD_OUT_PORT &= ~(_BV(JOYPAD_LATCH_PIN));
-
-	for(i = 0; i < 16; i++){
-		joypad1_status_lo >>= 1;
-		joypad2_status_lo >>= 1;
-		JOYPAD_OUT_PORT &= ~(_BV(JOYPAD_CLOCK_PIN));
-		if((JOYPAD_IN_PORT & (1 << JOYPAD_DATA1_PIN)) == 0)
-			joypad1_status_lo |= (1 << 15);
-		if((JOYPAD_IN_PORT & (1 << JOYPAD_DATA2_PIN)) == 0)
-			joypad2_status_lo |= (1 << 15);
-		JOYPAD_OUT_PORT |= _BV(JOYPAD_CLOCK_PIN);
-		for(u8 j = 0; j < 33 + 1; j++)
-			Wait200ns();
-	}
-
-	if(joypad1_status_lo == (BTN_START + BTN_SELECT + BTN_Y + BTN_B) || joypad2_status_lo == (BTN_START + BTN_SELECT + BTN_Y + BTN_B))
-		SoftReset();
-
-	/* Standard joypads end after 16 bits.  Only a Super Mouse/extended device
-	 * needs the second 16 clocks.  Skipping them on the normal controller path
-	 * halves the custom polling cost during playback. */
-	if(((joypad1_status_lo | joypad2_status_lo) & MOUSE_SIGNATURE) == 0u)
-		return;
-
-	for(i = 0; i < 8 + 1; i++)
-		Wait200ns();
-
-	for(i = 0; i < 16; i++){
-		joypad1_status_hi <<= 1;
-		joypad2_status_hi <<= 1;
-		JOYPAD_OUT_PORT &= ~(_BV(JOYPAD_CLOCK_PIN));
-		if((JOYPAD_IN_PORT & (1 << JOYPAD_DATA1_PIN)) == 0)
-			joypad1_status_hi |= 1;
-		if((JOYPAD_IN_PORT & (1 << JOYPAD_DATA2_PIN)) == 0)
-			joypad2_status_hi |= 1;
-		JOYPAD_OUT_PORT |= _BV(JOYPAD_CLOCK_PIN);
-		for(u8 j = 0; j < 33 + 1; j++)
-			Wait200ns();
-	}
-}
 
 static void DrawWindow(u8 x, u8 y, u8 w, u8 h, const char *title, const char *lb, const char *rb){
 	u8 x2, y2;
@@ -2481,67 +2430,7 @@ static void DrawWindow(u8 x, u8 y, u8 w, u8 h, const char *title, const char *lb
 }
 
 static void UpdateCursor(u8 ylimit){
-	u8 speed;
-	PollPad();
-	speed = (pad & BTN_SR) ? 1 : 2;
-
-	if((pad & BTN_LEFT)){
-		if(sprites[0].x < speed)
-			sprites[0].x = 0;
-		else
-			sprites[0].x -= speed;
-	}else if((pad & BTN_RIGHT)){
-		if(sprites[0].x + speed > (SCREEN_TILES_H * TILE_WIDTH) - 9)
-			sprites[0].x = (SCREEN_TILES_H * TILE_WIDTH) - 9;
-		else
-			sprites[0].x += speed;
-	}
-
-	if((pad & BTN_UP)){
-		if(sprites[0].y < speed)
-			sprites[0].y = 0;
-		else
-			sprites[0].y -= speed;
-	}else if((pad & BTN_DOWN)){
-		if(sprites[0].y + 8 + speed > ylimit + 3)
-			sprites[0].y = ylimit - 8 + 3;
-		else
-			sprites[0].y += speed;
-	}
-
-	for(u8 i = 0; i < 2; i++){
-		u16 p = ReadJoypad(i);
-		u16 motion;
-		s16 deltax, deltay;
-		s16 mousex, mousey;
-		const s16 mousexmax = (SCREEN_TILES_H * TILE_WIDTH) - 8;
-		const s16 mouseymax = ylimit - 4;
-
-		if(!(p & MOUSE_SIGNATURE))
-			continue;
-
-		motion = (i == 0) ? joypad1_status_hi : joypad2_status_hi;
-		deltax = motion & 0x007f;
-		deltay = (motion >> 8) & 0x007f;
-		if(motion & 0x0080)
-			deltax = -deltax;
-		if(motion & 0x8000)
-			deltay = -deltay;
-
-		mousex = (s16)sprites[0].x + deltax;
-		mousey = (s16)sprites[0].y + deltay;
-		if(mousex < 0)
-			mousex = 0;
-		else if(mousex > mousexmax)
-			mousex = mousexmax;
-		if(mousey < 0)
-			mousey = 0;
-		else if(mousey > mouseymax)
-			mousey = mouseymax;
-
-		sprites[0].x = (u8)mousex;
-		sprites[0].y = (u8)mousey;
-	}
+    PlayerInputUpdate(&pad,&oldpad,ylimit);
 }
 
 UZESID_NOINLINE static void PlayerInterface(void){
@@ -2552,6 +2441,7 @@ UZESID_NOINLINE static void PlayerInterface(void){
 	u8 cache_shortcut;
 
 	UpdateCursor(24);
+    if(player_input_key=='o'||player_input_key=='O'){CacheSelectWindow();return;}
 	raw_shortcut = ((pad & BTN_START) && !(oldpad & BTN_START));
 	cache_shortcut = ((pad & BTN_SELECT) && !(oldpad & BTN_SELECT));
 	if(sprites[0].y >= (CONT_BAR_Y + CONT_BTN_H) || sprites[0].x < CONT_BAR_X || sprites[0].x >= CONT_BAR_X + CONT_BAR_W)
@@ -2559,7 +2449,7 @@ UZESID_NOINLINE static void PlayerInterface(void){
 	else
 		btn = (u8)((sprites[0].x - CONT_BAR_X) / CONT_BTN_W);
 
-	if((pad & (BTN_Y | BTN_MOUSE_LEFT)) && !(oldpad & (BTN_Y | BTN_MOUSE_LEFT))){
+	if((pad & (BTN_Y | PLAYER_BTN_MOUSE_LEFT)) && !(oldpad & (BTN_Y | PLAYER_BTN_MOUSE_LEFT))){
 		lastbtn = btn;
 		newclick = 1;
 	}
@@ -2567,7 +2457,7 @@ UZESID_NOINLINE static void PlayerInterface(void){
 	if(lastbtn != 255){
 		u8 moff = (u8)(2 + (lastbtn * 2));
 		u8 xoff = (u8)((CONT_BAR_X / 8) + (lastbtn * (CONT_BTN_W / 8)));
-		u8 pressed = ((pad & (BTN_Y | BTN_MOUSE_LEFT)) && lastbtn != 7u) ? 0x28u : 0u;
+		u8 pressed = ((pad & (BTN_Y | PLAYER_BTN_MOUSE_LEFT)) && lastbtn != 7u) ? 0x28u : 0u;
 		SetTile(xoff + 0, (CONT_BAR_Y / 8) + 0,
 			(u8)(pgm_read_byte(&buttons_map[moff++]) + pressed));
 		SetTile(xoff + 1, (CONT_BAR_Y / 8) + 0,
@@ -2577,7 +2467,7 @@ UZESID_NOINLINE static void PlayerInterface(void){
 			(u8)(pgm_read_byte(&buttons_map[moff++]) + pressed));
 		SetTile(xoff + 1, (CONT_BAR_Y / 8) + 1,
 			(u8)(pgm_read_byte(&buttons_map[moff]) + pressed));
-		if(!(pad & (BTN_Y | BTN_MOUSE_LEFT)))
+		if(!(pad & (BTN_Y | PLAYER_BTN_MOUSE_LEFT)))
 			lastbtn = 255;
 	}
 
@@ -2671,7 +2561,7 @@ UZESID_NOINLINE static void PlayerInterface(void){
 		}
 #endif
 	}
-	if(lastbtn == 4 && (pad & (BTN_Y | BTN_MOUSE_LEFT)))
+	if(lastbtn == 4 && (pad & (BTN_Y | PLAYER_BTN_MOUSE_LEFT)))
 		sp.fast_forward = 2;
 }
 
@@ -2984,8 +2874,9 @@ UZESID_NOINLINE static void RawSidSelectWindow(void){
 		u8 i;
 		WaitVsync(1);
 		UpdateCursor(SCREEN_TILES_V * TILE_HEIGHT);
+        if(player_input_key==PLAYER_KEY_ESCAPE)break;
 		line = sprites[0].y / 8;
-		if((pad & (BTN_Y | BTN_SL | BTN_SR | BTN_MOUSE_LEFT)) && !(oldpad & (BTN_Y | BTN_SL | BTN_SR | BTN_MOUSE_LEFT)))
+		if((pad & (BTN_Y | BTN_SL | BTN_SR | PLAYER_BTN_MOUSE_LEFT)) && !(oldpad & (BTN_Y | BTN_SL | BTN_SR | PLAYER_BTN_MOUSE_LEFT)))
 			click = 1;
 		DrawWindow(4, 2, 22, SCREEN_TILES_V - 3, PSTR("Open SID"), PSTR("Cancel"), NULL);
 		PrintInt(16, SCREEN_TILES_V - 1, (foff < total) ? (foff + 1) : total, 1);

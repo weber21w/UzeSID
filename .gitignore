@@ -9,3 +9,8 @@ default/dep/
 default/.build-config-*
 default/.gameinfo.pack.properties
 db-tool/Songlengths_writable.bin
+
+default/player_keyboard_test
+default/cache_wire_test
+
+__pycache__/

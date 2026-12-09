@@ -343,4 +343,24 @@ Native 15.72 kHz synthesis is now the recommended and default build. The optimiz
 
 The 7.86 kHz interpolated build remains available when additional CPU margin is preferred.
 
-Title scrolling uses the same small `player_common/title_scroll.h` helper as the other players. The SID loader and specialized mixer remain local; networking is omitted to stay within the program and RAM budgets.
+Title scrolling and controller/keyboard input use the same shared helpers as the other players. The SID loader and specialized mixer remain local; networking is omitted to stay within the program and RAM budgets.
+
+## Keyboard, mouse and joypad input
+
+Port 1 accepts a joypad or SNES/Hyperkin mouse. Port 2 accepts an Uzebox keyboard
+interface, or a second joypad/mouse. Mouse buttons and movement work on either
+port; a mouse on port 1 can be used with the keyboard on port 2.
+
+- **Arrows:** move the pointer; **Enter/Space:** activate the pointed control.
+- **O:** open the bundled/SD browser; **Escape:** close the browser or cancel.
+
+Keyboard polling runs once per VSync and cannot relatch the controller bus
+between a mouse's standard and extended words. Mouse events use separate UI
+bits so a click cannot also become joypad X/A. The input implementation and
+decoder are shared in `player_common/player_input.*` and `player_keyboard.*`.
+Only the single padded `.uze` is needed on the SD card.
+
+The AVR database codecs use bulk copies guarded by compile-time wire-layout
+checks. Host tools retain the portable field codecs. `make -C default
+test-cache-layout` checks both implementations against the same 1,000 vectors;
+`make -C default test-input` checks keyboard decoding.

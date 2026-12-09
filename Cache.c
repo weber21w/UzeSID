@@ -134,8 +134,30 @@ void UzesidSpiInitReader(UzesidReader *io, UzesidSpiContext *ctx){
 	io->read_at = UzesidSpiReadAt;
 }
 
+
+/* The on-disk LIDX/USDC records already match AVR's little-endian, byte-aligned
+ * structures. Copy them directly instead of expanding every field assignment.
+ * Other targets retain explicit decoding; assertions guard every wire layout. */
+#ifndef UZESID_NATIVE_STRUCT_IO
+#ifdef __AVR__
+#define UZESID_NATIVE_STRUCT_IO 1
+#else
+#define UZESID_NATIVE_STRUCT_IO 0
+#endif
+#endif
+#if UZESID_NATIVE_STRUCT_IO
+#include <stddef.h>
+typedef char lidx_header_wire_layout[(sizeof(UzesidLidxHeader)==64 && offsetof(UzesidLidxHeader,flags)==8 && offsetof(UzesidLidxHeader,reserved)==48)?1:-1];
+typedef char lidx_record_wire_layout[(sizeof(UzesidLidxRecord)==24 && offsetof(UzesidLidxRecord,subtune_count)==16 && offsetof(UzesidLidxRecord,data_or_length)==20)?1:-1];
+typedef char usdc_header_wire_layout[(sizeof(UzesidUsdcHeader)==64 && offsetof(UzesidUsdcHeader,flags)==8 && offsetof(UzesidUsdcHeader,reserved)==52)?1:-1];
+typedef char usdc_entry_wire_layout[(sizeof(UzesidUsdcEntry)==128 && offsetof(UzesidUsdcEntry,usd_size)==20 && offsetof(UzesidUsdcEntry,first_block)==36 && offsetof(UzesidUsdcEntry,title)==44 && offsetof(UzesidUsdcEntry,author)==76 && offsetof(UzesidUsdcEntry,released)==108 && offsetof(UzesidUsdcEntry,entry_crc)==124)?1:-1];
+#endif
+
 /* ---- from lidx_ro.c ---- */
 static void lidx_decode_header(UzesidLidxHeader *out, const u8 raw[64]){
+#if UZESID_NATIVE_STRUCT_IO
+	memcpy(out,raw,64);
+#else
 	memcpy(out->magic, raw + 0, 4);
 	out->version = raw[4];
 	out->bucket_bits = raw[5];
@@ -151,13 +173,18 @@ static void lidx_decode_header(UzesidLidxHeader *out, const u8 raw[64]){
 	out->build_unix_time = UzesidRd32(raw + 40);
 	out->crc32 = UzesidRd32(raw + 44);
 	memcpy(out->reserved, raw + 48, 16);
+#endif
 }
 
 static void lidx_decode_record(UzesidLidxRecord *out, const u8 raw[24]){
+#if UZESID_NATIVE_STRUCT_IO
+	memcpy(out,raw,24);
+#else
 	memcpy(out->md5, raw + 0, 16);
 	out->subtune_count = UzesidRd16(raw + 16);
 	out->flags = UzesidRd16(raw + 18);
 	out->data_or_length = UzesidRd32(raw + 20);
+#endif
 }
 
 u8 UzesidLidxOpen(UzesidLidx *lidx, const UzesidReader *io, u32 base_offset){
@@ -321,6 +348,9 @@ static void wr32(u8 *p, u32 v){ p[0]=(u8)(v&0xffu); p[1]=(u8)((v>>8)&0xffu); p[2
 #endif
 
 static void usdc_decode_header(UzesidUsdcHeader *out, const u8 raw[64]){
+#if UZESID_NATIVE_STRUCT_IO
+	memcpy(out,raw,64);
+#else
 	memcpy(out->magic, raw + 0, 4);
 	out->version = raw[4];
 	out->block_shift = raw[5];
@@ -337,10 +367,14 @@ static void usdc_decode_header(UzesidUsdcHeader *out, const u8 raw[64]){
 	out->live_entries = UzesidRd32(raw + 44);
 	out->crc32 = UzesidRd32(raw + 48);
 	memcpy(out->reserved, raw + 52, 12);
+#endif
 }
 
 #if UZESID_DB_WRITE
 static void usdc_encode_header(const UzesidUsdcHeader *in, u8 raw[64]){
+#if UZESID_NATIVE_STRUCT_IO
+	memcpy(raw,in,64);
+#else
 	memset(raw, 0, 64);
 	memcpy(raw + 0, in->magic, 4);
 	raw[4] = in->version;
@@ -358,10 +392,14 @@ static void usdc_encode_header(const UzesidUsdcHeader *in, u8 raw[64]){
 	wr32(raw + 44, in->live_entries);
 	wr32(raw + 48, in->crc32);
 	memcpy(raw + 52, in->reserved, 12);
+#endif
 }
 #endif
 
 static void usdc_decode_entry(UzesidUsdcEntry *out, const u8 raw[128]){
+#if UZESID_NATIVE_STRUCT_IO
+	memcpy(out,raw,128);
+#else
 	memset(out, 0, sizeof(*out));
 	out->state = raw[0];
 	out->type = raw[1];
@@ -379,6 +417,7 @@ static void usdc_decode_entry(UzesidUsdcEntry *out, const u8 raw[128]){
 	memcpy(out->author, raw + 76, 32);
 	memcpy(out->released, raw + 108, 16);
 	out->entry_crc = UzesidRd32(raw + 124);
+#endif
 	out->title[31] = 0;
 	out->author[31] = 0;
 	out->released[15] = 0;
@@ -386,6 +425,9 @@ static void usdc_decode_entry(UzesidUsdcEntry *out, const u8 raw[128]){
 
 #if UZESID_DB_WRITE
 static void usdc_encode_entry(const UzesidUsdcEntry *in, u8 raw[128]){
+#if UZESID_NATIVE_STRUCT_IO
+	memcpy(raw,in,128);
+#else
 	memset(raw, 0, 128);
 	raw[0] = in->state;
 	raw[1] = in->type;
@@ -403,6 +445,7 @@ static void usdc_encode_entry(const UzesidUsdcEntry *in, u8 raw[128]){
 	memcpy(raw + 76, in->author, 32);
 	memcpy(raw + 108, in->released, 16);
 	wr32(raw + 124, in->entry_crc);
+#endif
 }
 #endif
 

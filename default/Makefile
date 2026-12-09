@@ -314,3 +314,14 @@ clean:
 
 ## Other dependencies
 -include $(shell mkdir dep 2>/dev/null) $(wildcard dep/*)
+
+include ../player_common/player_input.mk
+player_input.o player_keyboard.o: | check-source-headers $(BUILD_CONFIG_STAMP)
+
+.PHONY: test-cache-layout
+test-cache-layout:
+	@set -e; for mode in 0 1; do \
+	  $(HOSTCC) -std=gnu99 -Wall -Wextra -Wno-unused-function -ffunction-sections -fdata-sections -fsanitize=address,undefined -Wl,--gc-sections -DUZESID_DB_WRITE=1 -DUZESID_DIRECT_SID_ONLY=1 -DUZESID_NATIVE_STRUCT_IO=$$mode -I../db-tool/host-converter/stubs -I.. ../tests/cache_wire_test.c -o cache_wire_test; \
+	  ./cache_wire_test; \
+	done
+	$(RM) cache_wire_test
