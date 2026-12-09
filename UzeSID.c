@@ -1,4 +1,5 @@
 #include "UzeSID.h"
+#include "player_common/title_scroll.h"
 
 #ifndef UZESID_NOINLINE
 #define UZESID_NOINLINE __attribute__((noinline))
@@ -1212,16 +1213,16 @@ u8 masterVolume = 64;
 #define SONG_TITLE_BUF_LEN 64
 #endif
 #ifndef SONG_TITLE_VISIBLE_CHARS
-#define SONG_TITLE_VISIBLE_CHARS 18
+#define SONG_TITLE_VISIBLE_CHARS PLAYER_TITLE_COLUMNS
 #endif
 #ifndef SONG_TITLE_HOLD_START
-#define SONG_TITLE_HOLD_START 120
+#define SONG_TITLE_HOLD_START PLAYER_TITLE_HOLD
 #endif
 #ifndef SONG_TITLE_SCROLL_RATE
-#define SONG_TITLE_SCROLL_RATE 8
+#define SONG_TITLE_SCROLL_RATE PLAYER_TITLE_RATE
 #endif
 #ifndef SONG_TITLE_GAP
-#define SONG_TITLE_GAP 3
+#define SONG_TITLE_GAP PLAYER_TITLE_GAP
 #endif
 
 static char g_song_title[SONG_TITLE_BUF_LEN];
@@ -1468,27 +1469,8 @@ static void PrintSongTitle(u8 x, u8 y, u8 len){
 }
 
 static void UpdateSongTitleScroll(void){
-	u8 cycle_len;
-	if(g_song_title_len <= SONG_TITLE_VISIBLE_CHARS){
-		g_song_title_scroll = 0;
-		g_song_title_hold = SONG_TITLE_HOLD_START;
-		g_song_title_tick = 0;
-		return;
-	}
-	cycle_len = (u8)(g_song_title_len + SONG_TITLE_GAP);
-	if(g_song_title_scroll == 0 && g_song_title_hold){
-		g_song_title_hold--;
-		return;
-	}
-	g_song_title_tick++;
-	if(g_song_title_tick >= SONG_TITLE_SCROLL_RATE){
-		g_song_title_tick = 0;
-		g_song_title_scroll++;
-		if(g_song_title_scroll >= cycle_len){
-			g_song_title_scroll = 0;
-			g_song_title_hold = SONG_TITLE_HOLD_START;
-		}
-	}
+    PlayerTitleAdvance(g_song_title_len, SONG_TITLE_VISIBLE_CHARS,
+        &g_song_title_scroll, &g_song_title_hold, &g_song_title_tick);
 }
 
 static void SilenceBuffer(void){

@@ -342,3 +342,5 @@ UzeSID operates close to the ATmega644 flash, SRAM, and CPU limits.
 Native 15.72 kHz synthesis is now the recommended and default build. The optimized native path has been tested with register-heavy, pitch-heavy, and noise-heavy music while maintaining full-speed playback and smooth interface updates.
 
 The 7.86 kHz interpolated build remains available when additional CPU margin is preferred.
+
+Title scrolling uses the same small `player_common/title_scroll.h` helper as the other players. The SID loader and specialized mixer remain local; networking is omitted to stay within the program and RAM budgets.
