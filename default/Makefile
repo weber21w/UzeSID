@@ -135,7 +135,8 @@ DB_TOOL_DIR = ../db-tool
 DB_SID_DIR = $(DB_TOOL_DIR)/sids
 DB_FILE = $(DB_TOOL_DIR)/Songlengths_writable.bin
 DB_PREBUILT_HEADER = $(DB_TOOL_DIR)/prebuilt_sids.inc
-DB_PACK_TOOL = $(DB_TOOL_DIR)/pack_uze_dependency.py
+DB_SEED = $(DB_TOOL_DIR)/Songlengths_writable.seed.gz
+DB_EXPAND_TOOL = $(DB_TOOL_DIR)/expand_database.py
 PACK_INFO = .gameinfo.pack.properties
 DB_TAIL_SIZE ?= 128M
 DB_DIR_ENTRIES ?= 512
@@ -163,7 +164,13 @@ all: check-source-headers database $(RESOURCES) $(TARGET) $(PROJECT).hex $(PROJE
 
 database: $(DB_FILE)
 
-$(DB_FILE): $(DB_SID_FILES) $(DB_TOOL_FILES)
+# Normal builds expand the frozen release asset without the desktop converter.
+$(DB_FILE): $(DB_SEED) $(DB_EXPAND_TOOL)
+	python3 $(DB_EXPAND_TOOL) $(DB_SEED) $@
+
+# Rebuild a customized asset explicitly, then run make to package it.
+.PHONY: custom-database
+custom-database: $(DB_SID_FILES) $(DB_TOOL_FILES)
 	python3 $(DB_TOOL_DIR)/build_custom_database.py $(DB_SID_DIR) \
 		--output $(DB_FILE) --tail-size $(DB_TAIL_SIZE) \
 		--dir-entries $(DB_DIR_ENTRIES) --reserve 0 \
@@ -225,12 +232,17 @@ $(PROJECT).hex $(PROJECT).uze: check-size check-ram
 %.lss: $(TARGET)
 	avr-objdump -h -S $< > $@
 
-$(PACK_INFO): $(INFO) Makefile
-	@sed '/^dependency=/d' $(INFO) > $@
+.PHONY: FORCE_PACK_INFO
+FORCE_PACK_INFO:
 
-%.uze: %.hex $(TARGET) $(DB_FILE) $(PACK_INFO) $(DB_PACK_TOOL)
+$(PACK_INFO): $(INFO) Makefile FORCE_PACK_INFO
+	@sed '/^dependency=/d' $(INFO) > $@.tmp
+	@printf 'dependency=%s\n' '$(DB_FILE)' >> $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@rm -f $@.tmp
+
+%.uze: %.hex $(TARGET) $(DB_FILE) $(PACK_INFO)
 	$(UZEBIN_DIR)/packrom $(PROJECT).hex $@ $(PACK_INFO)
-	python3 $(DB_PACK_TOOL) $@ $(DB_FILE)
 
 check-size: $(TARGET)
 	@used=`avr-size -C --mcu=$(MCU) $(TARGET) | awk '/Program:/ {print $$2}'`; \
@@ -295,10 +307,10 @@ custom-db-help:
 	python3 ../db-tool/build_custom_database.py --help
 
 clean-db:
-	-rm -f $(DB_FILE) $(DB_FILE).manifest.json $(DB_PREBUILT_HEADER)
+	-rm -f $(DB_FILE) $(DB_FILE).manifest.json
 
 clean:
-	-rm -rf $(RESOURCES) $(OBJECTS) $(PROJECT).* dep/* *.uze .build-config-* $(PACK_INFO)
+	-rm -rf $(RESOURCES) $(OBJECTS) $(PROJECT).* dep/* *.uze .build-config-* $(PACK_INFO) $(PACK_INFO).tmp
 
 ## Other dependencies
 -include $(shell mkdir dep 2>/dev/null) $(wildcard dep/*)
